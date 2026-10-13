@@ -735,8 +735,7 @@ static void SSRelayoutTabBar(id bar) {
     NSArray<UIView *> *btns = SSOrderedTabBarButtons(barV);
 
     CGFloat   target[3] = { W * (1.0 / 6.0), W * 0.5, W * (5.0 / 6.0) };
-    NSInteger idxMap[3] = { 1, 3, 4 };            // 广场 / 聊天 / 自己
-    NSString *names[3]  = { @"广场", @"聊天", @"自己" };
+    NSInteger idxMap[3] = { 1, 3, 4 };            // 广场 / 聊天 / 自己（序号兜底用）
 
     // 移动 tab 按钮本体（承载文字 + 点击区）。注意：可见图标**不是**按钮的子视图，
     // 是 SOTabBar 自己绝对定位的 Lottie/头像视图，所以下面还要单独挪图标（SSRelayoutTabBarIcons），
