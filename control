@@ -1,8 +1,8 @@
 Package: com.huhansi.soulslim
 Name: SoulSlim
-Version: 1.28.0
+Version: 1.29.0
 Architecture: iphoneos-arm64
-Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、收掉未开键盘那一排快捷功能、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.28.0 为「干净版」：功能已全部正常（三格各就各位、中间可点、不穿透、长按不弹发帖、右滑进空间已禁），据「删掉没命中的探针与冗余」要求做清理——删除 hitTest:withEvent: 诊断 hook（v1.26 后已无功能、却把每次触摸热路径 hook 一遍只打印）、删除整套层级 dump SSDumpTabBar 及全部调用点与计数器、删除因 hitTest 移除而失效的 SSFindChatButton/SSChatButton/gChatBtn、删除已无用的 kDiag 开关、精简每次点击都打的 [tap] 噪声日志；并新增「聊天文字保持可见」KVO 守护（聊天 label 被隐藏时即刻拨回，修「广场刷到刷新位后聊天两字消失」）。保留：主动切 tab（tap 手势 + delegate 仅中间格）、掐长按手势、硬屏蔽 + KVO 复活守护。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，relayout=0 关闭底部重排。单 dylib，TrollFools 注入。
+Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、收掉未开键盘那一排快捷功能、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.29.0 为性能清理版：全工程无任何轮询（无 NSTimer/CADisplayLink/while），只剩 3 处一次性 dispatch_after；本轮把底栏 layoutSubviews 热路径上的开销清干净——SSIsTabBarButton 改缓存类 + isKindOfClass（零字符串分配）、类名判断统一 object_getClassName + strstr、SSHardKillView 加「已杀」标记不再重复遍历子树、新增 SSRefreshTabBar 让按钮列表每轮只扫一遍（原来扫三遍）、SSKillBarLongPress 加「已处理」短路，并默认关闭日志（零磁盘 IO，排查时 cfg 写 log=1）。同时重写「聊天文字保持可见」：v1.27 日志证明 label 本身 hid=0/alpha=1（没被隐藏），故改为同步同主题文字色 + bringSubviewToFront 防同层浮层遮挡 + 新增 hook _updateTabbarItemsTitleColor 正面拦截。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，relayout=0 关闭底部重排，log=1 打开日志。单 dylib，TrollFools 注入。
 Maintainer: huhansi
 Author: huhansi
 Section: Tweaks

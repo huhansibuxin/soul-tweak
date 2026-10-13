@@ -1,6 +1,30 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.28.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.29.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.29.0：性能清理（底栏热路径零字符串分配 / 幂等短路）+ 重写「聊天文字可见」──
+//    【CPU 审计结论】全工程**没有任何轮询**：无 NSTimer / CADisplayLink / while 循环；
+//    仅有 3 处一次性 dispatch_after（刷新态后 0.6s/3s 各纠一次、聊天列表 0.3/0.9/1.8s
+//    补救重载），每进程各只排一轮，可忽略。真正的主线程开销在**底栏 layoutSubviews 热路径**：
+//      · `SSIsTabBarButton` 原来每次 `NSStringFromClass + containsString` ⇒ 每轮 layout 对
+//        十几个子视图各分配一个字符串；**而且 hiding / relayout / neutralize 各扫一遍 subviews**，
+//        等于每轮扫 3 遍、分配几十个字符串。
+//      · `SSHardKillView` 每轮对同一批视图重复遍历整棵子树（明明早已杀过）。
+//      · `SSFadeTopFuncCells`（键盘快捷条 layoutSubviews，触发更频繁）同样每视图分配字符串。
+//    修法：
+//      · `SSIsTabBarButton` 改**缓存类 + isKindOfClass:** ⇒ 零字符串分配；
+//        类名判断统一改 `object_getClassName + strstr`（零分配）。
+//      · `SSHardKillView` 加**「已隐藏」短路**：已隐藏 ⇒ 整棵子树不可见 ⇒ 直接返回，
+//        不再每轮重复遍历（被 Soul 重新显示时下次调用会走完整流程再拆一次）。
+//      · 新增 `SSRefreshTabBar`：**按钮列表每轮只算一次**，hiding / relayout / neutralize
+//        复用同一份（原来扫 3 遍 → 现在 1 遍）。`SSKillBarLongPress` 加「已处理」标记短路。
+//      · **日志默认关闭**（`kVerboseLog = NO`）：干净版零磁盘 IO；排查时 cfg 写 `log=1`。
+//    【聊天文字消失】v1.27 日志实锤矛盾点：dump 里聊天 label 始终 `hid=0 a=1.00 txt=聊天`
+//      —— **文字对象本身没被隐藏**。所以「消失」只可能是 (a) 字色被改透明，或 (b) 被同层
+//      浮层盖住。v1.28 只挂了 KVO 盯 hidden ⇒ 对这两种情况都无效（所以仍消失）。本版改为：
+//      · `SSEnsureChatLabelVisible`：把聊天按钮文字色**同步成另一个可见按钮的同主题色**
+//        （绝不透明）+ 把聊天按钮 **bringSubviewToFront**（同层浮层盖不住）+ 兜 hidden/alpha。
+//      · 新增 hook `-[SOTabBar _updateTabbarItemsTitleColor]`：App 每次刷新标题色后立刻再同步一次。
 //
 //  ── v1.28.0：清理「干净版」——删死代码 / 去诊断 / 降主线程开销 ──
 //    功能已全部正常（三格各就各位、中间可点、不穿透、长按不弹发帖、右滑进空间已禁）。
@@ -228,10 +252,11 @@
 //
 //  cfg 开关（沙盒 Documents/soulslim.cfg，key=数值，缺省见下）：
 //    planet=1 publish=1 relayout=1 default_chat=1 topfunc=1 aigc=1 emoji=1
-//    chat_reload=1 diag=1 home_swipe=1
+//    chat_reload=1 home_swipe=1 log=0
 //    aigc 子开关：aigc_get / aigc_set / aigc_hide / aigc_action（缺省=1）
-//  临时想回到「落广场、不折腾」：写 default_chat=0 即可，其余功能不受影响。
+//  临时想回到「落广场、不折腾」：写 default_chat=0 即可，其余功能不影响。
 //  想恢复单聊页右滑进空间：写 home_swipe=0。
+//  想看日志排查：写 log=1（会往 Documents/soulslim.log 追加；默认关闭＝零磁盘 IO）。
 // ============================================================================
 
 #import <Foundation/Foundation.h>
@@ -280,7 +305,7 @@ static BOOL kRelayoutTabBar = YES;
 static BOOL kDefaultToChat  = YES;   // 默认落聊天页（启动期改写 App 的 tab 选择）
 static BOOL kChatReload     = YES;   // 聊天列表页出现后补数据重载（多次重试）
 static BOOL kBlockHomeSwipe = YES;   // 禁用单聊页「右滑进入对方空间」
-static BOOL kVerboseLog     = YES;
+static BOOL kVerboseLog     = NO;   // ⚡ 默认关闭：干净版零日志 IO 开销；排查时在 soulslim.cfg 写 log=1
 
 // aigc 子开关（v1.7.0 起的细分，已证与聊天记录无关）
 static BOOL kAigcGet        = YES;
@@ -328,8 +353,13 @@ static void SSHideView(id v) {
 // 把中间的「发布」按钮重新 setHidden:NO；从它复活到我们下一次纠正之间的窗口里，
 // 它仍能被点、能被长按 —— 这正是「中间长按弹出已被屏蔽的发帖」的来源。
 // 把手势 / enabled 也一并拆掉后，即便它复活也不再有交互能力。
+// ⚡ 快路径（v1.29.0）：若该视图**已经处于隐藏状态**，整棵子树都不可能被看见，
+//    无需再遍历（底栏 layoutSubviews 高频调用，这棵树的 walk 是实打实的主线程开销）。
+//    一旦 Soul 把它重新显示（hidden → NO），下次调用就会走完整流程重新拆掉手势/enabled。
+//    （这比「关联对象记已杀」更简单，也避免子视图被单独复活时失去兜底。）
 static void SSHardKillView(UIView *v) {
     if (!v) return;
+    if (v.hidden) return;                    // 已隐藏 ⇒ 子树不可见 ⇒ 短路
     if ([v isKindOfClass:[UIControl class]]) ((UIControl *)v).enabled = NO;
     for (UIGestureRecognizer *g in v.gestureRecognizers) g.enabled = NO;
     v.userInteractionEnabled = NO;
@@ -427,9 +457,22 @@ static NSString *SSButtonLabelText(UIView *btn) {
     return nil;
 }
 
+// ⚡ 性能：缓存类对象，用 isKindOfClass:（零字符串分配）替代 NSStringFromClass+containsString。
+//    底栏 layoutSubviews 高频触发，每轮都要对十几个子视图判类型 —— 原来每次都在分配字符串。
+static Class SSTabBarButtonClass(void) {
+    static Class c = NULL;
+    if (!c) c = NSClassFromString(@"UITabBarButton");
+    return c;
+}
+static Class SSTabOverlayClass(void) {          // SOTabAnimatedImageView（正中凸起大图）
+    static Class c = NULL;
+    if (!c) c = NSClassFromString(@"SOTabAnimatedImageView");
+    return c;
+}
 static BOOL SSIsTabBarButton(UIView *v) {
-    NSString *cls = NSStringFromClass([v class]);
-    return [cls isEqualToString:@"UITabBarButton"] || [cls containsString:@"TabBarButton"];
+    Class c = SSTabBarButtonClass();
+    if (c) return [v isKindOfClass:c];
+    return [NSStringFromClass([v class]) containsString:@"TabBarButton"];
 }
 
 static CGFloat SSBarWidth(id bar) {
@@ -452,10 +495,15 @@ static NSArray<UIView *> *SSOrderedTabBarButtons(UIView *barV) {
 // Soul 会在中间区（原「发布」凸起按钮处）挂一个长按手势（触发发帖）。这里把它关掉，
 // 避免「长按中间弹出发贴」。与切 tab 的 tap 手势互不影响。
 static void SSKillBarLongPress(UIView *barV) {
+    static const void *kLPDoneKey = &kLPDoneKey;
+    if (objc_getAssociatedObject(barV, kLPDoneKey)) return;      // 已处理过 → 不再遍历
+    if (barV.gestureRecognizers.count == 0) return;              // 没有手势 → 标都不标，等下次
+    objc_setAssociatedObject(barV, kLPDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     for (UIGestureRecognizer *g in barV.gestureRecognizers) {
-        if ([g isKindOfClass:[UILongPressGestureRecognizer class]] ||
-            [NSStringFromClass([g class]) rangeOfString:@"LongPress"].location != NSNotFound) {
-            if (g.enabled) { g.enabled = NO; SSLog(@"bar: disable long-press recognizer %@", NSStringFromClass([g class])); }
+        // ⚡ 零分配：用 object_getClassName + strstr，避免 NSStringFromClass。
+        const char *cn = object_getClassName(g);
+        if ([g isKindOfClass:[UILongPressGestureRecognizer class]] || strstr(cn, "LongPress")) {
+            if (g.enabled) { g.enabled = NO; SSLog(@"bar: disable long-press recognizer %s", cn); }
         }
     }
 }
@@ -547,10 +595,10 @@ static void SSInstallTapGesture(UIView *barV) {
 
 #pragma mark - 底部栏：隐藏星球 / 发布
 
-static void SSApplyTabBarHiding(id bar) {
+static void SSApplyTabBarHidingWithButtons(id bar, NSArray<UIView *> *btns) {
     if (!bar || ![bar isKindOfClass:[UIView class]]) return;
     UIView *barV = (UIView *)bar;
-    NSArray<UIView *> *btns = SSOrderedTabBarButtons(barV);
+    if (!btns) btns = SSOrderedTabBarButtons(barV);
 
     if (btns.count >= 5) {
         if (kHidePlanet) {
@@ -699,10 +747,10 @@ static void SSNeutralizeDecorRecursive(UIView *v) {
     }
 }
 
-static void SSNeutralizeDecor(id bar) {
+static void SSNeutralizeDecorWithButtons(id bar, NSArray<UIView *> *btns) {
     if (!bar || ![bar isKindOfClass:[UIView class]]) return;
     UIView *barV = (UIView *)bar;
-    NSArray<UIView *> *btns = SSOrderedTabBarButtons(barV);
+    if (!btns) btns = SSOrderedTabBarButtons(barV);
     if (btns.count < 3) return;                 // 按钮还没建好 → 先不动，避免误伤
 
     // ① 硬屏蔽「正中」的发布凸起大图（SOTabAnimatedImageView，46×46，位于 0.5W，覆盖 y≈-4~42）：
@@ -711,10 +759,14 @@ static void SSNeutralizeDecor(id bar) {
     //    ⚠️ v1.27.0：Soul 会在刷新态之后**很晚**又把它放出来（日志 [refresh+3s] dump 之后又冒出
     //    `hide publish button (idx2)`）⇒ 此前只做「一次性 SSHideView」，晚到的显示没兜住，所以
     //    文字会消失。改为硬屏蔽（连子树交互/手势一起拆）+ **挂复活守护**：一被显示就即刻再杀。
+    //    ⚡ v1.29.0：类名判断改用缓存类（零字符串分配）；SSHardKillView 内部有「已杀」标记，
+    //    重复调用不再遍历子树。
+    Class ovCls = SSTabOverlayClass();
     CGFloat midX = barV.bounds.size.width / 2.0;
     for (UIView *sv in barV.subviews) {
-        if ([NSStringFromClass([sv class]) containsString:@"SOTabAnimatedImageView"] &&
-            fabs(sv.center.x - midX) < 40.0) {
+        BOOL isOverlay = ovCls ? [sv isKindOfClass:ovCls]
+                               : [NSStringFromClass([sv class]) containsString:@"SOTabAnimatedImageView"];
+        if (isOverlay && fabs(sv.center.x - midX) < 40.0) {
             if (!sv.hidden || sv.alpha > 0.01) SSLog(@"hide center publish overlay (0.5W)");
             SSHardKillView(sv);
             SSGuardAgainstRevive(sv);
@@ -727,12 +779,58 @@ static void SSNeutralizeDecor(id bar) {
         if (!b.hidden && b.alpha > 0.01) b.userInteractionEnabled = YES;
     }
 }
+static void SSNeutralizeDecor(id bar) { SSNeutralizeDecorWithButtons(bar, nil); }
 
-static void SSRelayoutTabBar(id bar) {
+// 「聊天」文字保持可见（v1.29.0 重写）
+// 现象：广场滑到刷新位后，中间「聊天」两个字消失（图标还在）。
+// 设备日志铁证：label 的 hid=0 / alpha=1.00 / text=聊天 —— **文字对象本身没被隐藏**，
+// 所以「消失」只可能是两种：(a) 字色被改成透明；(b) 被同层浮层盖住（正中那块
+// SOTabAnimatedImageView，或刷新态自己冒出来的动画层）。
+// 对策（一次覆盖两种可能、随 layout 幂等执行、零轮询）：
+//   ① 把聊天按钮的文字色同步成「另一个可见按钮」的文字色（同主题色，绝不会是透明）；
+//   ② 把聊天按钮 bringSubviewToFront ⇒ 同层任何浮层都盖不住它（最可能的那条）；
+//   ③ 顺手兜 hidden/alpha（KVO 守护保留作即时兜底）。
+static void SSEnsureChatLabelVisible(UIView *barV, NSArray<UIView *> *btns) {
+    UIView *chatBtn = nil, *refBtn = nil;
+    for (UIView *b in btns) {
+        if (b.hidden || b.alpha < 0.01) continue;
+        NSString *lab = SSButtonLabelText(b);
+        if (!lab.length) continue;
+        if (!chatBtn && [lab isEqualToString:@"聊天"]) { chatBtn = b; continue; }
+        if (!refBtn) refBtn = b;                     // 任意其它可见按钮 → 同主题参考
+    }
+    if (!chatBtn) return;
+
+    UIView *lv = SSLabelViewOf(chatBtn);
+    if (lv) {
+        static int gChatFixLog = 0;
+        if (lv.hidden) { lv.hidden = NO;
+            if (gChatFixLog < 20) { gChatFixLog++; SSLog(@"chat label: hidden was YES -> fixed"); } }
+        if (lv.alpha < 1.0) { CGFloat oldA = lv.alpha; lv.alpha = 1.0;
+            if (gChatFixLog < 20) { gChatFixLog++; SSLog(@"chat label: alpha %.2f -> 1.0", oldA); } }
+        SSGuardKeepVisible(lv);                      // 即时兜底：被隐藏的瞬间拨回
+        if (refBtn && [lv isKindOfClass:[UILabel class]]) {
+            UIView *rl = SSLabelViewOf(refBtn);
+            if ([rl isKindOfClass:[UILabel class]]) {
+                UIColor *ref = ((UILabel *)rl).textColor;
+                UILabel *cl = (UILabel *)lv;
+                if (ref && ![ref isEqual:cl.textColor]) {
+                    if (gChatFixLog < 20) { gChatFixLog++;
+                        SSLog(@"chat label: textColor %@ -> %@ (ref=%@)",
+                              cl.textColor, ref, NSStringFromClass([rl class])); }
+                    cl.textColor = ref;
+                }
+            }
+        }
+    }
+    [barV bringSubviewToFront:chatBtn];              // 防同层浮层遮挡
+}
+
+static void SSRelayoutTabBarWithButtons(id bar, NSArray<UIView *> *btns) {
     if (!kRelayoutTabBar || ![bar isKindOfClass:[UIView class]]) return;
     UIView *barV = (UIView *)bar;
     CGFloat W = SSBarWidth(bar);
-    NSArray<UIView *> *btns = SSOrderedTabBarButtons(barV);
+    if (!btns) btns = SSOrderedTabBarButtons(barV);
 
     CGFloat   target[3] = { W * (1.0 / 6.0), W * 0.5, W * (5.0 / 6.0) };
     NSInteger idxMap[3] = { 1, 3, 4 };            // 广场 / 聊天 / 自己（序号兜底用）
@@ -773,28 +871,29 @@ static void SSRelayoutTabBar(id bar) {
     }
     #undef SS_MOVE_BTN
 
-    // 「聊天」文字保持可见：Soul 在刷新态之后会把中间聊天的文字 label setHidden:YES
-    // （图标仍在 ⇒ 用户看到「只剩图标、两个字消失」）。给该 label 挂 KVO 守护，隐藏瞬间拨回。
-    for (UIView *b in btns) {
-        if (b.hidden || b.alpha < 0.01) continue;
-        NSString *lab = SSButtonLabelText(b);
-        if (lab && [lab isEqualToString:@"聊天"]) {
-            UIView *lv = SSLabelViewOf(b);
-            if (lv) SSGuardKeepVisible(lv);
-        }
-    }
+    // 「聊天」文字保持可见（改字色 + 置顶 + 兜 hidden/alpha）。
+    SSEnsureChatLabelVisible(barV, btns);
 
     // 图标/头像跟按钮一起走（关键：否则图标留在 5 等分位，中间 0.5W 点不动）
     SSRelayoutTabBarIcons(barV);
 
-    // 兜底：装饰视图一律不吃触摸，保证任何浮层都抢不走按钮的点击。
-    SSNeutralizeDecor(barV);
+    // 兜底：装饰视图一律不吃触摸，保证任何浮层都抢不走按钮的点击（复用同一份按钮列表）。
+    SSNeutralizeDecorWithButtons(barV, btns);
 
     // 掐掉 bar 自身的长按手势（防「长按中间弹发帖」）。
     SSKillBarLongPress(barV);
 
     // ★ 主动切「聊天」tab：装 tap 手势（v1.25.0 正解，见上方注释）
     SSInstallTapGesture(barV);
+}
+
+// 每轮 layout 一次到位：按钮列表只扫一遍，hiding 与 relayout 复用同一份。
+//（原来 hiding / relayout / neutralize 各自扫一遍 subviews，是底栏最热路径上的重复开销。）
+static void SSRefreshTabBar(id bar) {
+    if (!bar || ![bar isKindOfClass:[UIView class]]) return;
+    NSArray<UIView *> *btns = SSOrderedTabBarButtons((UIView *)bar);
+    SSApplyTabBarHidingWithButtons(bar, btns);
+    SSRelayoutTabBarWithButtons(bar, btns);
 }
 
 #pragma mark - SOTabBar hooks
@@ -805,8 +904,7 @@ static void (*orig_setupTabBarLottieItems)(id, SEL);
 static void hook_setupTabBarLottieItems(id self, SEL _cmd) {
     orig_setupTabBarLottieItems(self, _cmd);
     SSRecordIconSlots(self);          // 位置仍是原始值 → 先记录槽位
-    SSApplyTabBarHiding(self);
-    SSRelayoutTabBar(self);
+    SSRefreshTabBar(self);
 }
 
 static void (*orig_tabBarLayoutSubviews)(id, SEL);
@@ -817,8 +915,7 @@ static void hook_tabBarLayoutSubviews(id self, SEL _cmd) {
     // 逐步补记槽位：对「尚未记录」的 outlet，仅当位置仍接近某槽位原始中心时才记录
     // （内部按名字去重 + 位置校验）。这样后创建的 userItem 也能被补上。
     SSRecordIconSlots(self);
-    SSApplyTabBarHiding(self);
-    SSRelayoutTabBar(self);
+    SSRefreshTabBar(self);
     gInTabBarLayout = NO;
 }
 
@@ -827,28 +924,33 @@ static void hook_tabBarLayoutSubviews(id self, SEL _cmd) {
 static void (*orig_updateTabBarLottieItems)(id, SEL);
 static void hook_updateTabBarLottieItems(id self, SEL _cmd) {
     if (orig_updateTabBarLottieItems) orig_updateTabBarLottieItems(self, _cmd);
-    SSApplyTabBarHiding(self);
-    SSRelayoutTabBar(self);
+    SSRefreshTabBar(self);
 }
 static void (*orig_tabBarUpdateUI)(id, SEL);
 static void hook_tabBarUpdateUI(id self, SEL _cmd) {
     if (orig_tabBarUpdateUI) orig_tabBarUpdateUI(self, _cmd);
-    SSApplyTabBarHiding(self);
-    SSRelayoutTabBar(self);
+    SSRefreshTabBar(self);
 }
 static void (*orig_tabBarUpdateUIWithNeedLoad)(id, SEL, BOOL);
 static void hook_tabBarUpdateUIWithNeedLoad(id self, SEL _cmd, BOOL need) {
     if (orig_tabBarUpdateUIWithNeedLoad) orig_tabBarUpdateUIWithNeedLoad(self, _cmd, need);
-    SSApplyTabBarHiding(self);
-    SSRelayoutTabBar(self);
+    SSRefreshTabBar(self);
 }
 // playAnimationAppearIndex:disappearIndex: 会按索引 setHidden: 各 Lottie（可能把发布/刷新的
 // 图标又放出来），跑完必须再纠正一次。
 static void (*orig_tabBarPlayAnimation)(id, SEL, NSInteger, NSInteger);
 static void hook_tabBarPlayAnimation(id self, SEL _cmd, NSInteger appear, NSInteger disappear) {
     if (orig_tabBarPlayAnimation) orig_tabBarPlayAnimation(self, _cmd, appear, disappear);
-    SSApplyTabBarHiding(self);
-    SSRelayoutTabBar(self);
+    SSRefreshTabBar(self);
+}
+
+// App 每次刷新 tab 标题色（切主题 / 皮肤 / 刷新态）后，立刻把聊天按钮的文字色同步回来 ——
+// 这是「聊天两字消失 ＝ 字色被改成透明」那条路径的正面拦截（v1.29.0）。
+static void (*orig_updateTabbarItemsTitleColor)(id, SEL);
+static void hook_updateTabbarItemsTitleColor(id self, SEL _cmd) {
+    if (orig_updateTabbarItemsTitleColor) orig_updateTabbarItemsTitleColor(self, _cmd);
+    if (!kRelayoutTabBar || ![self isKindOfClass:[UIView class]]) return;
+    SSEnsureChatLabelVisible((UIView *)self, SSOrderedTabBarButtons((UIView *)self));
 }
 
 // 广场「刷新」态入口：Soul 走 -[SOTabBar setSquareTabbarUpdateStatus:] →
@@ -889,14 +991,12 @@ static void hook_updateSquareUploadView(id self, SEL _cmd, BOOL x) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             UIView *bar = wb; if (!bar) return;
-            SSApplyTabBarHiding(bar);
-            SSRelayoutTabBar(bar);
+            SSRefreshTabBar(bar);
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             UIView *bar = wb; if (!bar) return;
-            SSApplyTabBarHiding(bar);
-            SSRelayoutTabBar(bar);
+            SSRefreshTabBar(bar);
         });
     }
 }
@@ -1045,10 +1145,11 @@ static void hook_vrKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc)
 
 static void SSFadeTopFuncCells(UIView *v) {
     for (UIView *sv in v.subviews) {
-        NSString *cn = NSStringFromClass([sv class]);
-        if ([cn containsString:@"TopFuncListCell"] || [cn containsString:@"TopFuncItem"]) {
-            sv.alpha = 0.0;
-            sv.userInteractionEnabled = NO;
+        // ⚡ 零分配：object_getClassName + strstr（原来每次 NSStringFromClass + containsString）。
+        const char *cn = object_getClassName(sv);
+        if (strstr(cn, "TopFuncListCell") || strstr(cn, "TopFuncItem")) {
+            if (sv.alpha != 0.0) sv.alpha = 0.0;                       // 幂等：已是 0 就不再写
+            if (sv.userInteractionEnabled) sv.userInteractionEnabled = NO;
         }
         SSFadeTopFuncCells(sv);
     }
@@ -1111,11 +1212,12 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcSet        = SSFlag(@"aigc_set",     YES);
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
+        kVerboseLog     = SSFlag(@"log",          NO);   // 日志默认关（干净版）；排查时 cfg 写 log=1
 
-        SSLog(@"=== SoulSlim v1.28.0 loaded (pid=%d) ===", getpid());
-        SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d",
+        SSLog(@"=== SoulSlim v1.29.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
-              kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe);
+              kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
 
         Class tabBar = SSClass(@"SOTabBar");
         SSHook(tabBar, @"_setupTabBarLottieItems", (IMP)&hook_setupTabBarLottieItems, (IMP *)&orig_setupTabBarLottieItems);
@@ -1126,6 +1228,9 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(tabBar, @"updateUIWithNeedLoad:",          (IMP)&hook_tabBarUpdateUIWithNeedLoad,  (IMP *)&orig_tabBarUpdateUIWithNeedLoad);
         SSHook(tabBar, @"playAnimationAppearIndex:disappearIndex:",
                (IMP)&hook_tabBarPlayAnimation, (IMP *)&orig_tabBarPlayAnimation);
+        // 标题色刷新后立刻把「聊天」文字色同步回来（拦截「字色被改透明」那条路径）
+        SSHook(tabBar, @"_updateTabbarItemsTitleColor",
+               (IMP)&hook_updateTabbarItemsTitleColor, (IMP *)&orig_updateTabbarItemsTitleColor);
 
         // 广场「刷新」态入口：把刷新图标挪到广场那格 + 关交互（⚠️第3参必须是 BOOL，见上）
         SSHook(tabBar, @"updateTabbarSquareUploadView:",
