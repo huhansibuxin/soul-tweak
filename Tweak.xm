@@ -1,6 +1,28 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.13.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.14.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.14.0：废弃启动窗劫持（它才是「聊天记录不显示」的真凶）+ 修底栏刷新跑位 ──
+//  实机日志（3 次启动一致）：
+//    default_chat: hijack window OPEN
+//    passthru setSelectedIndex 0            <- App 想落广场
+//    hijack selectTabWithType 1 -> 4        <- 我们把它改写成聊天
+//    [vc] SOChatListVC _fetchConversations -> rows=0 total=0
+//    [vc] SOChatListVC _updateTableView    -> rows=3 total=3
+//        vis=3 [SoulCustomEntranceCell|奇遇铃…] [SoulSystemMessageCell|Soul空间站…]
+//              [SoulCustomEntranceCell|宇宙哔哔机特权…]
+//  ⇒ 会话列表 VC 一直在正常工作，但**数据源里只有 3 条系统入口**，真实会话没进来。
+//    根因：劫持让聊天页在 App 启动初期（数据未就绪）就被激活，会话集合那时是空的，
+//    之后也没被重取。v1.10 的「延迟切换」是等 App 就绪后才切，列表因此完整。
+//
+//  本版改动：
+//    1) 删除启动窗劫持（不再 hook selectTabWithType: / setSelectedIndex:）；
+//       改为「启动遮罩 + 延迟切换」：先盖一层遮罩挡住广场首帧，2s 后调 App 正规入口
+//       selectTabWithType:4（type4 = 聊天），切换完成再撤遮罩 —— 视觉上仍是直接进聊天，
+//       但不再打乱 App 的启动节奏。cfg: mask(默认1) / mask_delay(默认2.0)
+//    2) 删除「移动图标视图」那一段（问题2 的根源）：图标是按钮的子视图，坐标是相对按钮的，
+//       之前却按整条 bar 的坐标去设，导致图标甩出按钮、盖到别的 tab 上；刷新时按钮重建即错乱。
+//       按钮本体已在上面移动过，图标会自动跟随。
 //
 //  ── v1.13.0：修掉诊断观测盲区（之前多轮结论其实被 dump 截断误导）──
 //  **重大更正**：v1.8~v1.12 反复出现的「聊天页 pager 只有一个空容器」是假象 ——
@@ -129,11 +151,12 @@ static BOOL kDefaultToChat  = YES;
 static BOOL kVerboseLog     = YES;
 static BOOL kDiag           = YES;
 
-// v1.12.0 劫持隔离开关（用于二分定位「哪一句劫持破坏了会话列表加载」）
-static BOOL     kHjSetSel    = NO;   // 是否改写 setSelectedIndex:（默认关 —— 疑似有害）
-static BOOL     kHjSelType   = YES;  // 是否改写 selectTabWithType:（默认开 —— App 正规入口）
-static BOOL     kHjFallback  = NO;   // 窗口关闭后是否补切一次（默认关 —— 疑似二次切换有害）
-static double   kHjWindow    = 2.5;  // 劫持窗秒数
+// v1.14.0：废弃「启动窗劫持」（v1.11~v1.13 实测有害）——它把 App 第一次的 tab 选择
+//   改写成聊天页，导致会话列表在数据就绪前被激活，只加载到 3 条系统入口（total=3），
+//   真实会话不再进入数据源。改回 v1.10 已验证可用的「延迟切换」，
+//   并用一层「启动遮罩」盖住广场首帧，做到视觉上不闪跳。
+static BOOL     kMask        = YES;  // 启动遮罩（=0 关闭，则能看见广场闪一下）
+static double   kMaskDelay   = 2.0;  // 启动后多久切到聊天页（秒）；遮罩随之撤除
 
 // v1.13.0 自我修复开关：仅当检测到「聊天列表表被顶到屏幕外」时才动手（健康时不触发）
 static BOOL     kHealPager   = YES;
@@ -198,12 +221,6 @@ static NSString *SSButtonLabelText(UIView *btn) {
 static BOOL SSIsTabBarButton(UIView *v) {
     NSString *cls = NSStringFromClass([v class]);
     return [cls isEqualToString:@"UITabBarButton"] || [cls containsString:@"TabBarButton"];
-}
-
-static void SSMoveCenterX(id v, CGFloat x) {
-    if (!v || ![v isKindOfClass:[UIView class]]) return;
-    UIView *view = (UIView *)v;
-    CGPoint c = view.center; c.x = x; view.center = c;
 }
 
 static CGFloat SSBarWidth(id bar) {
@@ -283,53 +300,50 @@ static void SSRelayoutTabBar(id bar) {
     NSInteger idxMap[3] = { 1, 3, 4 };            // 广场 / 聊天 / 自己
     NSString *names[3]  = { @"广场", @"聊天", @"自己" };
 
+    // 把一个 tab 按钮移到目标中心（只动按钮本体，不动它的子视图/图标）
+    #define SS_MOVE_BTN(sv, tcx) do { \
+        UIView *_v = (sv); \
+        CGRect _f = _v.frame; \
+        CGFloat _nx = (tcx) - _f.size.width / 2.0; \
+        if (fabs(_f.origin.x - _nx) > 0.5) { _f.origin.x = _nx; _v.frame = _f; } \
+    } while (0)
+
+    // ★ v1.14.0：优先「按文案」定位 —— 双击广场刷新时该 tab 文案会临时变成「刷新」，
+    //   所以「刷新」也认作广场；聊天/自己 文案稳定。找不到的再用序号兜底。
+    //   （序号法在 App 重建/重排 tab 子视图时会错配，故降级为兜底。）
+    BOOL found[3] = { NO, NO, NO };
     if (btns.count >= 5) {
-        // 序号定位（不受「广场 -> 刷新」文案变化影响）
-        for (int i = 0; i < 3; i++) {
-            UIView *sv = btns[idxMap[i]];
-            CGRect f = sv.frame;
-            CGFloat newX = target[i] - f.size.width / 2.0;
-            if (fabs(f.origin.x - newX) > 0.5) {
-                f.origin.x = newX;
-                sv.frame = f;
-                SSLog(@"relayout btn idx%ld(%@) -> center %.1f", (long)idxMap[i], names[i], target[i]);
-            }
-        }
-    } else {
-        // 兜底：文本匹配
         for (UIView *sv in btns) {
             NSString *lab = SSButtonLabelText(sv);
             if (!lab.length) continue;
-            for (int i = 0; i < 3; i++) {
-                if (![lab isEqualToString:names[i]]) continue;
-                CGRect f = sv.frame;
-                CGFloat newX = target[i] - f.size.width / 2.0;
-                if (fabs(f.origin.x - newX) > 0.5) {
-                    f.origin.x = newX;
-                    sv.frame = f;
-                    SSLog(@"relayout btn %@ -> center %.1f (text)", lab, target[i]);
-                }
-            }
+            int i = -1;
+            if ([lab isEqualToString:@"广场"] || [lab isEqualToString:@"刷新"]) i = 0;
+            else if ([lab isEqualToString:@"聊天"]) i = 1;
+            else if ([lab isEqualToString:@"自己"]) i = 2;
+            if (i < 0 || found[i]) continue;
+            found[i] = YES;
+            SS_MOVE_BTN(sv, target[i]);
+            SSLog(@"relayout btn(%@)->center %.1f (text)", lab, target[i]);
+        }
+        for (int i = 0; i < 3; i++) {
+            if (found[i]) continue;
+            SS_MOVE_BTN(btns[idxMap[i]], target[i]);
+            SSLog(@"relayout btn idx%ld(%@)->center %.1f (index fallback)", (long)idxMap[i], names[i], target[i]);
+        }
+    } else if (btns.count >= 3) {
+        // 极端兜底：只有 3 个按钮时按出现顺序铺开
+        for (int i = 0; i < 3 && i < (int)btns.count; i++) {
+            SS_MOVE_BTN(btns[i], target[i]);
         }
     }
+    #undef SS_MOVE_BTN
 
-    NSArray *groups = @[
-        @[ SSCall0(bar, @"secondItem_select") ?: [NSNull null],
-           SSCall0(bar, @"secondItem_unselect") ?: [NSNull null] ],
-        @[ SSCall0(bar, @"fourthItem_select") ?: [NSNull null],
-           SSCall0(bar, @"fourthItem_unselect") ?: [NSNull null] ],
-        @[ SSCall0(bar, @"userItem") ?: [NSNull null] ],
-    ];
-    for (int i = 0; i < 3; i++) {
-        for (id iv in groups[i]) {
-            if (![iv isKindOfClass:[UIView class]]) continue;
-            CGFloat cur = ((UIView *)iv).center.x;
-            if (fabs(cur - target[i]) > 0.5) {
-                SSMoveCenterX(iv, target[i]);
-                SSLog(@"relayout icon %@ -> center %.1f", names[i], target[i]);
-            }
-        }
-    }
+    // ★ v1.14.0：删掉「移动图标视图」那段。
+    //   图标（firstItem_select / secondItem_select / userItem …）是 UITabBarButton 的子视图，
+    //   它的 center 是「相对按钮」的坐标；之前却按整条 bar 的坐标（71.7 / 215 / 358）去设，
+    //   图标被甩到按钮之外、盖到别的 tab 上 —— 刷新时按钮重建，就表现为
+    //   「中间变成自己、广场跑到右边、左边一个眼睛」。
+    //   按钮本体已经在上面移动过了，图标会自动跟随，无需再动。
 }
 
 #pragma mark - SOTabBar hooks
@@ -463,50 +477,50 @@ static void SSLogTabVCs(id ctrl) {
 static NSInteger const SSChatTabIndex = 3;   // 聊天在 tab 中的序号
 static NSInteger const SSChatTabType  = 4;   // App 内部 type 枚举：4 = 聊天
 
-// ---- 启动窗「劫持」：让 App 第一次决定落哪个 tab 时就已经是聊天页 ----
-// 这样首帧即聊天，不会先亮一下广场再跳（v1.10.0 延迟切的问题）。
-static BOOL gHijackOn = NO;
+// ---- 启动遮罩：盖住广场首帧，等我们切到聊天页后再撤 ----
+// v1.11~v1.13 的「启动窗劫持」（在 App 第一次决定落哪个 tab 时把它改写成聊天页）
+// 实测有害：聊天页在数据未就绪时被激活，会话列表只拿到 3 条系统入口。
+// 现在改回「延迟切换」（v1.10 实测列表正常），用遮罩消除视觉上的广场闪跳。
+static UIView *gLaunchMask = nil;
 
-static void SSHijackClose(void) {
-    if (!gHijackOn) return;
-    gHijackOn = NO;
-    SSLog(@"default_chat: hijack window CLOSED");
-}
-static void SSHijackOpen(void) {
-    if (!kDefaultToChat || gHijackOn) return;
-    gHijackOn = YES;
-    SSLog(@"default_chat: hijack window OPEN (%.1fs) [setsel=%d seltype=%d fallback=%d]",
-          kHjWindow, kHjSetSel, kHjSelType, kHjFallback);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kHjWindow * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        SSHijackClose();
-    });
-}
-
-// 拦 App 的裸设：-[UITabBarController setSelectedIndex:]（仅对本 App 的 tab 控制器生效）
-static void (*orig_setSelectedIndex)(id, SEL, NSInteger);
-static void hook_setSelectedIndex(id self, SEL _cmd, NSInteger idx) {
-    if (kDefaultToChat && gHijackOn && kHjSetSel && idx != SSChatTabIndex &&
-        [self isKindOfClass:NSClassFromString(@"NewTabBarController")]) {
-        SSLog(@"hijack setSelectedIndex %ld -> %ld", (long)idx, (long)SSChatTabIndex);
-        orig_setSelectedIndex(self, _cmd, SSChatTabIndex);
-        return;
+static UIWindow *SSAppKeyWindow(void) {
+    for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+        if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+            if (w.isKeyWindow) return w;
+        }
     }
-    if (kDiag && [self isKindOfClass:NSClassFromString(@"NewTabBarController")])
-        SSLog(@"passthru setSelectedIndex %ld (hijack=%d setsel=%d)", (long)idx, gHijackOn, kHjSetSel);
-    orig_setSelectedIndex(self, _cmd, idx);
+    return [UIApplication sharedApplication].keyWindow;
 }
 
-// 拦 App 的正规入口：-[NewTabBarController selectTabWithType:isUpload:withExtension:]
-static void (*orig_hijackSelTab)(id, SEL, NSInteger, BOOL, id);
-static void hook_hijackSelTab(id self, SEL _cmd, NSInteger type, BOOL up, id ext) {
-    if (kDefaultToChat && gHijackOn && kHjSelType && type != SSChatTabType) {
-        SSLog(@"hijack selectTabWithType %ld -> %ld", (long)type, (long)SSChatTabType);
-        orig_hijackSelTab(self, _cmd, SSChatTabType, up, ext);
-        return;
-    }
-    SSLog(@"passthru selectTabWithType %ld (hijack=%d seltype=%d)", (long)type, gHijackOn, kHjSelType);
-    orig_hijackSelTab(self, _cmd, type, up, ext);
+static void SSShowLaunchMask(void) {
+    if (!kMask || !kDefaultToChat || gLaunchMask) return;
+    UIWindow *w = SSAppKeyWindow();
+    if (!w) return;
+    UIView *m = [[UIView alloc] initWithFrame:w.bounds];
+    m.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    m.backgroundColor = [UIColor colorWithWhite:0.05 alpha:1.0];   // 与 SOUL 深色底接近
+    m.userInteractionEnabled = NO;                                  // 绝不吞掉用户操作
+    m.tag = 0x53534C4D;                                             // "SSLM"
+    [w addSubview:m];
+    [w bringSubviewToFront:m];
+    gLaunchMask = m;
+    SSLog(@"default_chat: launch mask shown");
 }
+
+static void SSHideLaunchMask(void) {
+    UIView *m = gLaunchMask;
+    gLaunchMask = nil;
+    if (!m) return;
+    SSLog(@"default_chat: launch mask removing");
+    [UIView animateWithDuration:0.18 animations:^{
+        m.alpha = 0.0;
+    } completion:^(BOOL finished) {
+        [m removeFromSuperview];
+    }];
+}
+
+static void SSSelectChatTab(id ctrl);
 
 static void SSSelectChatTab(id ctrl) {
     if (!kDefaultToChat) return;
@@ -523,8 +537,6 @@ static void SSSelectChatTab(id ctrl) {
 
 static void (*orig_tabCtrlViewDidLoad)(id, SEL);
 static void hook_tabCtrlViewDidLoad(id self, SEL _cmd) {
-    // 先开窗，再跑原逻辑 —— App 可能在 viewDidLoad 内部就设第一个 tab
-    SSHijackOpen();
     orig_tabCtrlViewDidLoad(self, _cmd);
     SSLogTabVCs(self);
 }
@@ -535,18 +547,29 @@ static void hook_tabCtrlViewDidAppear(id self, SEL _cmd, BOOL animated) {
     orig_tabCtrlViewDidAppear(self, _cmd, animated);
     SSLogTabVCs(self);
 
-    // ★ v1.11.0：不再「延迟切换」，靠 viewDidLoad 打开的劫持窗 —— App 第一次决定
-    //   落哪个 tab 时就被改写成聊天页，首帧即聊天，不会先亮广场再跳。
-    //   v1.12.0：兜底补切改为受 kHjFallback 控制（默认关，疑似二次切换有害）。
+    // ★ v1.14.0：改回「延迟切换」（v1.10 实测会话列表完整）。
+    //   v1.11~v1.13 的启动窗劫持会在数据未就绪时激活聊天页，列表只剩 3 条系统入口。
+    //   这里先盖一层遮罩盖住广场首帧，等 App 启动流程走完（kMaskDelay 秒）再切到聊天页，
+    //   切换完成后撤除遮罩 —— 视觉上就是"直接进聊天"，且不给 App 打乱节奏。
     __block id c = self;
-    if (kDefaultToChat && kHjFallback) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((kHjWindow + 0.3) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            SSHijackClose();
-            UITabBarController *tc = (UITabBarController *)c;
-            if ([tc isKindOfClass:[UITabBarController class]] && tc.selectedIndex != SSChatTabIndex) {
-                SSLog(@"default_chat: fallback -> chat (cur=%ld)", (long)tc.selectedIndex);
-                SSSelectChatTab(c);
-            }
+    if (kDefaultToChat) {
+        SSShowLaunchMask();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMaskDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            SSLogTabVCs(c);
+            UIWindow *w = SSAppKeyWindow();          // 遮罩保持在最上层（App 可能又插了新视图）
+            if (w && gLaunchMask) [w bringSubviewToFront:gLaunchMask];
+            SSSelectChatTab(c);
+            // 再确认一次（App 启动后段可能把 tab 拨回广场），然后撤遮罩
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                UITabBarController *tc = (UITabBarController *)c;
+                if ([tc isKindOfClass:[UITabBarController class]] && tc.selectedIndex != SSChatTabIndex) {
+                    SSLog(@"default_chat: recheck -> chat (cur=%ld)", (long)tc.selectedIndex);
+                    SSSelectChatTab(c);
+                }
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    SSHideLaunchMask();
+                });
+            });
         });
     }
 
@@ -849,23 +872,22 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcSet        = SSFlag(@"aigc_set",     YES);
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
-        // v1.12.0 劫持隔离
-        kHjSetSel       = SSFlag(@"hj_setsel",    NO);
-        kHjSelType      = SSFlag(@"hj_seltype",   YES);
-        kHjFallback     = SSFlag(@"hj_fallback",  NO);
+        // v1.14.0 启动遮罩 + 延迟切换
+        kMask           = SSFlag(@"mask",          YES);
         {
-            id w = SSFlags()[@"hj_window"];
-            if (w) kHjWindow = [w doubleValue];
+            id d = SSFlags()[@"mask_delay"];
+            if (d) kMaskDelay = [d doubleValue];
         }
-        // v1.13.0 自我修复（有守卫：仅在表格被顶到屏幕外时触发）
-        kHealPager      = SSFlag(@"heal_pager",   YES);
+        // v1.13.0 自我修复（有守卫）。v1.14.0 起默认关闭：
+        // 劫持已删除（它是列表异常的根因），而这个修复在 pager 过渡动画期间可能误判。
+        kHealPager      = SSFlag(@"heal_pager",    NO);
 
-        SSLog(@"=== SoulSlim v1.13.0 loaded (pid=%d) ===", getpid());
-        SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d diag=%d | aigc_get=%d aigc_set=%d aigc_hide=%d aigc_action=%d | hj_setsel=%d hj_seltype=%d hj_fallback=%d hj_window=%.1f | heal=%d",
+        SSLog(@"=== SoulSlim v1.14.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d diag=%d | aigc_get=%d aigc_set=%d aigc_hide=%d aigc_action=%d | mask=%d mask_delay=%.1f | heal=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kDiag,
               kAigcGet, kAigcSet, kAigcHide, kAigcAction,
-              kHjSetSel, kHjSelType, kHjFallback, kHjWindow, kHealPager);
+              kMask, kMaskDelay, kHealPager);
 
         Class tabBar = SSClass(@"SOTabBar");
         SSHook(tabBar, @"_setupTabBarLottieItems", (IMP)&hook_setupTabBarLottieItems, (IMP *)&orig_setupTabBarLottieItems);
@@ -877,11 +899,8 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
                (IMP)&hook_tabCtrlViewDidAppear, (IMP *)&orig_tabCtrlViewDidAppear);
         SSHook(SSClass(@"NewTabBarController"), @"tabBarController:didSelectViewController:",
                (IMP)&hook_tabCtrlDidSelectVC, (IMP *)&orig_tabCtrlDidSelectVC);
-        // 启动窗内劫持：让 App 第一次落 tab 时就是聊天页（无跳变）
-        SSHook(SSClass(@"NewTabBarController"), @"selectTabWithType:isUpload:withExtension:",
-               (IMP)&hook_hijackSelTab, (IMP *)&orig_hijackSelTab);
-        SSHook(SSClass(@"UITabBarController"), @"setSelectedIndex:",
-               (IMP)&hook_setSelectedIndex, (IMP *)&orig_setSelectedIndex);
+        // 注：v1.14.0 起不再劫持 selectTabWithType: / setSelectedIndex:
+        //     （启动窗劫持会把会话列表打残，见文件头说明）
 
         Class inputBar = SSClass(@"SOInputBar");
         SSHook(inputBar, @"setShowAIGCChatTopicBtn:", (IMP)&hook_setShowAIGCChatTopicBtn, (IMP *)&orig_setShowAIGCChatTopicBtn);
