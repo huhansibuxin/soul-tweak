@@ -1,22 +1,24 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.6.0  (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.7.0  (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
-//  ───────────────────────────── 本版为「诊断 + 可远程 bisect」版 ─────────────
-//  v1.5.0 实机结论：高度归零取消后输入栏正常，但「聊天记录不在」依旧。
-//  老板新证据（关键）：**星球没修好的版本(v1.2)聊天记录是好的；星球修好之后(v1.3+)
-//  聊天记录就没了** ⇒ 元凶在「修星球」那一批改动里（隐藏 UITabBarButton / 重排 /
-//  默认进聊天 / SOTabBar 的 layoutSubviews hook），**不是**那排快捷功能。
+//  ─────────────────── v1.6.0 远程二分（SSH killall+uiopen+cfg）实测结论 ─────────
+//  依次关掉各功能、逐项回归「聊天记录是否还在」，得到：
+//    planet=0 publish=0 relayout=0 topfunc=0 aigc=0 emoji=0  →  聊天记录正常 ✔
+//    逐项打开后，**只有 `aigc` 一开就复现「聊天记录消失」**（emoji 关掉也照样复现）。
+//  ⇒ 真凶是聊天输入栏 AI 灯泡这一组 hook（SOInputBar），与底部栏/重排/功能条无关。
+//     （老板原来以为的「星球修好后才坏」是巧合。）
 //
-//  本版做两件事：
-//   1) 【可远程 bisect】所有功能开关改从沙盒文件读取：
-//        Documents/soulslim.cfg   (key=0/1, 缺省=开启)
-//        planet / publish / relayout / default_chat / topfunc / aigc / emoji
-//      ⇒ 改完 cfg 用 killall+uiopen 重启即可逐项排除，无需重新编译。
-//   2) 【完整视图树 dump】装载后 / tab 控制器出现后 / 延迟 2.5s / 6s 各 dump 一次：
-//        所有 UIWindow 的完整子视图树（类名 + frame + hidden + alpha），
-//        UIScrollView 附 contentSize/contentOffset，UITableView 附 sections/rows。
-//      ⇒ 直接看聊天页到底有没有消息列表、行数是多少、被谁挡了。
+//  本版把 aigc 拆成 4 个独立子开关，一次构建即可精确到「哪一句」：
+//     aigc        总开关（1=处理 AI 灯泡）
+//     aigc_get    是否覆盖 getter  showAIGCChatTopicBtn -> NO   （v1.6 默认 YES，头号嫌疑）
+//     aigc_set    是否强制 setter 参数为 NO
+//     aigc_hide   是否把 AIGCChatTopicButton 视图隐藏
+//     aigc_action 是否拦截点击 aigcChatTopicAction
+//  缺省值已改为：get=0 set=1 hide=1 action=1（即先去掉最可疑的 getter 覆盖）。
+//
+//  其余功能开关（沙盒 Documents/soulslim.cfg, key=0/1, 缺省=开启）：
+//     planet / publish / relayout / default_chat / topfunc / emoji / diag
 // ============================================================================
 
 #import <Foundation/Foundation.h>
@@ -64,6 +66,12 @@ static BOOL kRelayoutTabBar = YES;
 static BOOL kDefaultToChat  = YES;
 static BOOL kVerboseLog     = YES;
 static BOOL kDiag           = YES;
+
+// aigc 子开关（v1.7.0，用于精确定位是哪一句干掉聊天记录）
+static BOOL kAigcGet        = NO;   // 覆盖 getter showAIGCChatTopicBtn -> NO（头号嫌疑）
+static BOOL kAigcSet        = YES;  // 强制 setter 参数为 NO
+static BOOL kAigcHide       = YES;  // 隐藏 AIGCChatTopicButton 视图
+static BOOL kAigcAction     = YES;  // 拦截点击
 
 #pragma mark - 日志
 
@@ -341,13 +349,20 @@ static void hook_tabCtrlViewDidAppear(id self, SEL _cmd, BOOL animated) {
 
 static void (*orig_setShowAIGCChatTopicBtn)(id, SEL, BOOL);
 static void hook_setShowAIGCChatTopicBtn(id self, SEL _cmd, BOOL show) {
-    orig_setShowAIGCChatTopicBtn(self, _cmd, kHideAIGCBtn ? NO : show);
-    if (kHideAIGCBtn) SSHideView(SSCall0(self, @"AIGCChatTopicButton"));
+    if (!kHideAIGCBtn) { orig_setShowAIGCChatTopicBtn(self, _cmd, show); return; }
+    orig_setShowAIGCChatTopicBtn(self, _cmd, kAigcSet ? NO : show);
+    if (kAigcHide) SSHideView(SSCall0(self, @"AIGCChatTopicButton"));
 }
 static BOOL (*orig_showAIGCChatTopicBtn)(id, SEL);
-static BOOL hook_showAIGCChatTopicBtn(id self, SEL _cmd) { if (kHideAIGCBtn) return NO; return orig_showAIGCChatTopicBtn(self, _cmd); }
+static BOOL hook_showAIGCChatTopicBtn(id self, SEL _cmd) {
+    if (kHideAIGCBtn && kAigcGet) return NO;
+    return orig_showAIGCChatTopicBtn(self, _cmd);
+}
 static void (*orig_aigcChatTopicAction)(id, SEL);
-static void hook_aigcChatTopicAction(id self, SEL _cmd) { if (kHideAIGCBtn) return; orig_aigcChatTopicAction(self, _cmd); }
+static void hook_aigcChatTopicAction(id self, SEL _cmd) {
+    if (kHideAIGCBtn && kAigcAction) return;
+    orig_aigcChatTopicAction(self, _cmd);
+}
 
 #pragma mark - 联想表情 hooks
 
@@ -413,11 +428,16 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kHideAIGCBtn    = SSFlag(@"aigc",         YES);
         kHideEmojiAssoc = SSFlag(@"emoji",        YES);
         kDiag           = SSFlag(@"diag",         YES);
+        kAigcGet        = SSFlag(@"aigc_get",     NO);
+        kAigcSet        = SSFlag(@"aigc_set",     YES);
+        kAigcHide       = SSFlag(@"aigc_hide",    YES);
+        kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.6.0 loaded (pid=%d) ===", getpid());
-        SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d diag=%d",
+        SSLog(@"=== SoulSlim v1.7.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d diag=%d | aigc_get=%d aigc_set=%d aigc_hide=%d aigc_action=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
-              kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kDiag);
+              kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kDiag,
+              kAigcGet, kAigcSet, kAigcHide, kAigcAction);
 
         Class tabBar = SSClass(@"SOTabBar");
         SSHook(tabBar, @"_setupTabBarLottieItems", (IMP)&hook_setupTabBarLottieItems, (IMP *)&orig_setupTabBarLottieItems);
