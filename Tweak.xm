@@ -1,6 +1,35 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.29.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.30.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.30.0：修复「广场刷新后『自己』点不动」—— 底栏按钮判定与 subviews 顺序彻底解耦 ──
+//    【根因（v1.29 自己引入的回归）】v1.29 为让聊天文字不被浮层盖住，加了
+//    `[barV bringSubviewToFront:chatBtn]`。它会把聊天按钮**移到 bar.subviews 数组末尾**
+//    （v1.27 设备 dump：底栏 16 个子视图、5 个 UITabBarButton 在 sv[11..15]，
+//     即 sv[11]=星球 sv[12]=广场 sv[13]=发布 sv[14]=聊天 sv[15]=自己），
+//    于是数组顺序从 [星球 广场 发布 聊天 自己] 变成 [星球 广场 发布 自己 聊天]。
+//    而 v1.28 及以前的代码处处**按序号**取义：`btns[0]`=星球、`btns[2]`=发布、
+//    兜底 `idxMap{1,3,4}`=「广场/聊天/自己」。顺序一变，序号语义全错：
+//      · 任一轮某个按钮文案取不到时（Soul 刷新态会短暂重建 label），兜底分支就会把
+//        **「自己」按钮搬到正中**、聊天搬到 5/6 ⇒ 表现正是「广场滑到刷新位后，
+//        自己这个按钮点不动」（按钮已被搬走，原地只剩不可交互的头像图标）；
+//      · 还可能误判「发布」⇒ 误杀/漏杀。
+//    【修法】
+//      · **不再动底栏按钮顺序**：删掉 bar 级 bringSubviewToFront，改为只把 label 提到
+//        **它自己按钮内部**的最前；
+//      · 底栏按钮**角色化**：按文案一次归类（星球/广场·刷新/聊天/自己）→ 弱引用缓存
+//        （`SSClassifyRoles` / `SSRoleView`），此后 hiding / 摆位 / 文字 / 命中判定全部走角色；
+//      · **识别不到就保持原位**（`SSLogOnce` 记一条），彻底删掉「按序号猜」的兜底 ——
+//        宁可这一轮不动，也绝不把按钮搬错位；
+//      · 「发布」改为**几何规则**识别：无任何文案 + 贴近正中 + 不是已知角色（三重保险）；
+//      · 中间点击判定格由「±0.115W 估算」改为**聊天按钮真实半宽**（与按钮严格重合）；
+//      · 撤销 v1.29 的「长按手势只关一次」短路：Soul 之后还会往底栏加手势，
+//        必须每轮幂等关（成本可忽略）。
+//    【文字消失】仍按「字色不可见」修，但改为**只在 alpha<0.05 / nil 时才纠正** ——
+//      不再无条件把聊天字色改成别的按钮的颜色（那会盖掉选中态高亮）。
+//    【诊断】log=1 时新增：角色表快照（状态不变不写）+「自己」「聊天」按钮中心的
+//      hitTest 命中链 + 底栏手势清单 + tap 判定日志。复现一次即可判定
+//      「按钮被搬走」还是「被浮层吃掉」。
 //
 //  ── v1.29.0：性能清理（底栏热路径零字符串分配 / 幂等短路）+ 重写「聊天文字可见」──
 //    【CPU 审计结论】全工程**没有任何轮询**：无 NSTimer / CADisplayLink / while 循环；
@@ -330,6 +359,21 @@ static void SSLog(NSString *fmt, ...) {
     if (f) { fputs(line.UTF8String, f); fclose(f); }
 }
 
+// 去重日志：同一个 key 最多写 N 条（底栏 layoutSubviews 是高频路径，排查时不能刷爆日志）。
+// 专门给「状态快照 / 未识别角色 / 命中探针」这类会反复触发的诊断用。
+static void SSLogOnce(NSString *key, NSString *fmt, ...) {
+    if (!kVerboseLog) return;
+    static NSMutableDictionary<NSString *, NSNumber *> *seen = nil;
+    if (!seen) seen = [NSMutableDictionary dictionary];
+    NSInteger n = [seen[key] integerValue];
+    if (n >= 6) return;
+    seen[key] = @(n + 1);
+    va_list ap; va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    SSLog(@"[%@] %@", key, msg);
+}
+
 #pragma mark - 工具
 
 static id SSCall0(id obj, NSString *selName) {
@@ -480,6 +524,70 @@ static CGFloat SSBarWidth(id bar) {
     return (w > 0) ? w : 430.0;
 }
 
+#pragma mark - 底栏按钮「角色化」表（v1.30.0：与 subviews 顺序彻底解耦）
+
+// 为什么必须有这张表（v1.29 的「自己点不动」根因）：
+//   v1.29 为了让聊天文字不被浮层盖住，加了 `[barV bringSubviewToFront:chatBtn]`。
+//   `bringSubviewToFront:` 会把聊天按钮**移到 bar.subviews 数组末尾**（实测底栏 16 个子视图，
+//   5 个 UITabBarButton 排在最后：… sv[14]=聊天 sv[15]=自己），于是数组顺序
+//   从 [星球 广场 发布 聊天 自己] 变成 [星球 广场 发布 自己 聊天]。
+//   而旧代码处处按**序号**取义：`btns[0]`当星球、`btns[2]`当发布、
+//   兜底 `idxMap{1,3,4}` 当「广场/聊天/自己」。顺序一变 ⇒ 序号语义全错：
+//     · 某一轮如果某个文案取不到（Soul 刷新态会短暂重建 label），兜底分支就会把
+//       **「自己」按钮搬到正中**（btns[3]）、把聊天搬到 5/6 ⇒ 看上去就是
+//       「广场刷新后，自己这个按钮点不动了」（按钮已被搬走，原地只剩不可交互的头像图标）。
+//     · 更糟：`btns[2]` 可能已不是发布 ⇒ 误杀/漏杀。
+//   修法（本版）：
+//     ① **不再动底栏按钮顺序**（去掉 bringSubviewToFront，改为只把 label 提到它自己按钮内的最前）；
+//     ② 归类改成**按文案**一次识别、弱引用缓存（星球/广场·刷新/聊天/自己），此后一切判定走角色；
+//     ③ **识别不到就不动**（绝不按序号猜），彻底消除「按钮被搬错位」的可能。
+typedef NS_ENUM(NSInteger, SSBtnRole) {
+    SSBtnRolePlanet = 0,   // 星球（隐藏）
+    SSBtnRoleSquare,       // 广场（刷新态文案会变成「刷新」）
+    SSBtnRoleChat,         // 聊天
+    SSBtnRoleMine,         // 自己
+    SSBtnRoleCount,
+};
+static const char *kRoleName[SSBtnRoleCount] = { "planet", "square", "chat", "mine" };
+
+static __weak UIView *gRoleBtn[SSBtnRoleCount];   // 角色 -> 按钮（弱引用）
+static __weak UIView *gRoleBar = nil;             // 这些角色属于哪条底栏
+
+static BOOL SSRoleAlive(SSBtnRole r, UIView *bar) {
+    UIView *v = gRoleBtn[r];
+    return (v != nil && v.superview == bar);      // 被移出底栏 / 被重建 ⇒ 缓存失效
+}
+static void SSRoleSet(SSBtnRole r, UIView *v, NSString *why) {
+    if (v == gRoleBtn[r]) return;
+    gRoleBtn[r] = v;
+    SSLog(@"role: %s = %@ (%@) f=%@", kRoleName[r], NSStringFromClass([v class]), why,
+          NSStringFromCGRect(v.frame));
+}
+
+// 归类：只认「文案」。识别不到就保留上一次缓存，不猜、不移。
+// 「发布」不在这里归类 —— 它是无文案的正中空壳，由 hiding 步骤按几何规则处理。
+static void SSClassifyRoles(UIView *bar, NSArray<UIView *> *btns) {
+    if (gRoleBar != bar) {                        // 换了一条底栏 ⇒ 清表重来
+        gRoleBar = bar;
+        for (int i = 0; i < SSBtnRoleCount; i++) gRoleBtn[i] = nil;
+    }
+    for (int i = 0; i < SSBtnRoleCount; i++) if (!SSRoleAlive((SSBtnRole)i, bar)) gRoleBtn[i] = nil;
+
+    for (UIView *b in btns) {
+        NSString *lab = SSButtonLabelText(b);
+        if (!lab.length) continue;
+        if ([lab isEqualToString:@"星球"])                              SSRoleSet(SSBtnRolePlanet, b, lab);
+        else if ([lab isEqualToString:@"广场"] || [lab isEqualToString:@"刷新"]) SSRoleSet(SSBtnRoleSquare, b, lab);
+        else if ([lab isEqualToString:@"聊天"])                          SSRoleSet(SSBtnRoleChat,   b, lab);
+        else if ([lab isEqualToString:@"自己"])                          SSRoleSet(SSBtnRoleMine,   b, lab);
+    }
+}
+
+// 取角色按钮（失效返回 nil）——所有使用点都必须走这里，绝不再用 btns[i]。
+static UIView *SSRoleView(SSBtnRole r, UIView *bar) {
+    return SSRoleAlive(r, bar) ? gRoleBtn[r] : nil;
+}
+
 #pragma mark - 底部 tab 按钮
 
 // 真实顺序（UITabBarButton 在 subviews 中的出现顺序 = tab 顺序）：
@@ -494,11 +602,10 @@ static NSArray<UIView *> *SSOrderedTabBarButtons(UIView *barV) {
 
 // Soul 会在中间区（原「发布」凸起按钮处）挂一个长按手势（触发发帖）。这里把它关掉，
 // 避免「长按中间弹出发贴」。与切 tab 的 tap 手势互不影响。
+// ⚠️ v1.30.0：撤销 v1.29 的「已处理就跳过」短路 —— Soul 会在**之后**（如刷新态）再往
+//    底栏加手势，一旦提前打了标记，晚到的手势就永远关不掉（关长按是每次 layout 都该做的
+//    廉价幂等动作：底栏手势最多两三条，遍历成本可忽略）。
 static void SSKillBarLongPress(UIView *barV) {
-    static const void *kLPDoneKey = &kLPDoneKey;
-    if (objc_getAssociatedObject(barV, kLPDoneKey)) return;      // 已处理过 → 不再遍历
-    if (barV.gestureRecognizers.count == 0) return;              // 没有手势 → 标都不标，等下次
-    objc_setAssociatedObject(barV, kLPDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     for (UIGestureRecognizer *g in barV.gestureRecognizers) {
         // ⚡ 零分配：用 object_getClassName + strstr，避免 NSStringFromClass。
         const char *cn = object_getClassName(g);
@@ -529,7 +636,12 @@ static BOOL SSIsMidZone(UIView *barV, CGPoint p) {
     if (!barV) return NO;
     CGFloat W = barV.bounds.size.width, H = barV.bounds.size.height;
     if (W <= 1.0) return NO;
-    if (fabs(p.x - W / 2.0) > W * 0.115) return NO;   // 横向：仅中间格
+    // 横向半宽：已知「聊天」按钮时**直接用它的真实半宽**（判定格与按钮严格重合，
+    // 绝不会碰到左右两格）；未知时退回 0.115W 兜底。
+    CGFloat halfW = W * 0.115;
+    UIView *chat = SSRoleView(SSBtnRoleChat, barV);
+    if (chat && chat.frame.size.width > 1.0) halfW = chat.frame.size.width / 2.0;
+    if (fabs(p.x - W / 2.0) > halfW) return NO;       // 横向：仅中间格
     if (p.y < -24.0 || p.y > H + 8.0) return NO;      // 纵向：底栏范围（含上方小幅凸起）
     return YES;
 }
@@ -564,7 +676,11 @@ static void SSSwitchToChatTab(UIView *barV) {
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
     UIView *bar = g.view;
     if (!bar) return NO;
-    return SSIsMidZone(bar, [g locationInView:bar]);
+    CGPoint p = [g locationInView:bar];
+    BOOL mid = SSIsMidZone(bar, p);
+    SSLogOnce(@"tapbegin", @"tap shouldBegin p=(%.0f,%.0f) bar=%.0fx%.0f -> %@",
+              p.x, p.y, bar.bounds.size.width, bar.bounds.size.height, mid ? @"MID(接手)" : @"放行");
+    return mid;
 }
 - (void)onTap:(UITapGestureRecognizer *)g {
     UIView *bar = g.view;
@@ -600,30 +716,34 @@ static void SSApplyTabBarHidingWithButtons(id bar, NSArray<UIView *> *btns) {
     UIView *barV = (UIView *)bar;
     if (!btns) btns = SSOrderedTabBarButtons(barV);
 
-    if (btns.count >= 5) {
-        if (kHidePlanet) {
-            UIView *b = btns[0];
-            if (!b.hidden) SSLog(@"hide planet button (idx0)");
+    // 星球：按**角色**取（v1.30.0 起不再用 btns[0] —— 序号会被任何重排打乱）。
+    if (kHidePlanet) {
+        UIView *b = SSRoleView(SSBtnRolePlanet, barV);
+        if (b) {
+            if (!b.hidden) SSLog(@"hide 星球按钮");
             SSHardKillView(b);               // 硬屏蔽：复活也不再有交互能力
             SSGuardAgainstRevive(b);         // 复活即刻再杀
         }
-        if (kHidePublish) {
-            UIView *b = btns[2];
-            if (!b.hidden) SSLog(@"hide publish button (idx2)");
-            SSHardKillView(b);
-            SSGuardAgainstRevive(b);
-        }
-    } else {
-        CGFloat barCenterX = barV.bounds.size.width / 2.0;
+    }
+
+    // 发布：**按几何规则**识别 —— 无任何文案的正中空壳 UITabBarButton
+    //（v1.27 dump：BTN[2] f={174,1,82,48} 无 subviews；聊天按钮有 sub[1] label 文案）。
+    // 三重保险，避免误杀：① 必须有文案的按钮一律跳过；② 必须是已知角色之外的按钮；
+    // ③ 必须贴近正中（自己/广场离正中 140+px，绝不可能被误判）。
+    if (kHidePublish && btns.count >= 5) {
+        CGFloat midX = barV.bounds.size.width / 2.0;
         for (UIView *sv in btns) {
+            if (sv == gRoleBtn[SSBtnRoleSquare] ||
+                sv == gRoleBtn[SSBtnRoleChat]   ||
+                sv == gRoleBtn[SSBtnRoleMine]   ||
+                sv == gRoleBtn[SSBtnRolePlanet]) continue;
+            if (sv.hidden) continue;                       // 已经是死的
             NSString *lab = SSButtonLabelText(sv);
-            if (kHidePlanet && lab && [lab isEqualToString:@"星球"]) {
-                SSHideView(sv); continue;
-            }
-            if (kHidePublish && (lab == nil || lab.length == 0) &&
-                fabs(sv.center.x - barCenterX) < 60.0) {
-                SSHideView(sv); continue;
-            }
+            if (lab.length) continue;                      // 有文案 ⇒ 不是发布空壳
+            if (fabs(sv.center.x - midX) > 40.0) continue; // 不在正中
+            SSLog(@"hide 发布空壳按钮 f=%@", NSStringFromCGRect(sv.frame));
+            SSHardKillView(sv);
+            SSGuardAgainstRevive(sv);
         }
     }
 
@@ -781,49 +901,50 @@ static void SSNeutralizeDecorWithButtons(id bar, NSArray<UIView *> *btns) {
 }
 static void SSNeutralizeDecor(id bar) { SSNeutralizeDecorWithButtons(bar, nil); }
 
-// 「聊天」文字保持可见（v1.29.0 重写）
+// 「聊天」文字保持可见（v1.30.0 重写）
 // 现象：广场滑到刷新位后，中间「聊天」两个字消失（图标还在）。
 // 设备日志铁证：label 的 hid=0 / alpha=1.00 / text=聊天 —— **文字对象本身没被隐藏**，
-// 所以「消失」只可能是两种：(a) 字色被改成透明；(b) 被同层浮层盖住（正中那块
-// SOTabAnimatedImageView，或刷新态自己冒出来的动画层）。
-// 对策（一次覆盖两种可能、随 layout 幂等执行、零轮询）：
-//   ① 把聊天按钮的文字色同步成「另一个可见按钮」的文字色（同主题色，绝不会是透明）；
-//   ② 把聊天按钮 bringSubviewToFront ⇒ 同层任何浮层都盖不住它（最可能的那条）；
-//   ③ 顺手兜 hidden/alpha（KVO 守护保留作即时兜底）。
-static void SSEnsureChatLabelVisible(UIView *barV, NSArray<UIView *> *btns) {
-    UIView *chatBtn = nil, *refBtn = nil;
-    for (UIView *b in btns) {
-        if (b.hidden || b.alpha < 0.01) continue;
-        NSString *lab = SSButtonLabelText(b);
-        if (!lab.length) continue;
-        if (!chatBtn && [lab isEqualToString:@"聊天"]) { chatBtn = b; continue; }
-        if (!refBtn) refBtn = b;                     // 任意其它可见按钮 → 同主题参考
-    }
+// 所以「消失」只可能是「字色被改成了不可见（clear / alpha≈0）」。
+// 对策（随 layout 幂等执行、零轮询）：
+//   ① 只在字色**确实不可见**时才纠正（alpha≈0 或 nil）⇒ 不去覆盖正常的选中/未选中主题色；
+//   ② 顺手兜 hidden/alpha（KVO 守护保留作即时兜底）；
+//   ③ 把 label 提到**它自己按钮内**的最前（防按钮内兄弟视图遮挡）——
+//      ⚠️ 绝不再 `[barV bringSubviewToFront:chatBtn]`：那会把按钮挪到 subviews 末尾、
+//         打乱底栏子视图顺序（v1.29「自己点不动」的元凶，见上方角色表注释）。
+static void SSEnsureChatLabelVisible(UIView *barV) {
+    UIView *chatBtn = SSRoleView(SSBtnRoleChat, barV);
     if (!chatBtn) return;
-
     UIView *lv = SSLabelViewOf(chatBtn);
-    if (lv) {
-        static int gChatFixLog = 0;
-        if (lv.hidden) { lv.hidden = NO;
-            if (gChatFixLog < 20) { gChatFixLog++; SSLog(@"chat label: hidden was YES -> fixed"); } }
-        if (lv.alpha < 1.0) { CGFloat oldA = lv.alpha; lv.alpha = 1.0;
-            if (gChatFixLog < 20) { gChatFixLog++; SSLog(@"chat label: alpha %.2f -> 1.0", oldA); } }
-        SSGuardKeepVisible(lv);                      // 即时兜底：被隐藏的瞬间拨回
-        if (refBtn && [lv isKindOfClass:[UILabel class]]) {
-            UIView *rl = SSLabelViewOf(refBtn);
-            if ([rl isKindOfClass:[UILabel class]]) {
-                UIColor *ref = ((UILabel *)rl).textColor;
-                UILabel *cl = (UILabel *)lv;
-                if (ref && ![ref isEqual:cl.textColor]) {
-                    if (gChatFixLog < 20) { gChatFixLog++;
-                        SSLog(@"chat label: textColor %@ -> %@ (ref=%@)",
-                              cl.textColor, ref, NSStringFromClass([rl class])); }
-                    cl.textColor = ref;
+    if (!lv) return;
+
+    if (lv.hidden) { lv.hidden = NO; SSLogOnce(@"chatfix", @"chat label: hidden=YES -> 拨回可见"); }
+    if (lv.alpha < 1.0) lv.alpha = 1.0;
+    SSGuardKeepVisible(lv);                      // 即时兜底：被隐藏的瞬间拨回
+
+    if ([lv isKindOfClass:[UILabel class]]) {
+        UILabel *cl = (UILabel *)lv;
+        UIColor *cur = cl.textColor;
+        BOOL invisible = (cur == nil) ||
+                         (CGColorGetAlpha(cur.CGColor) < 0.05) ||
+                         (cur == [UIColor clearColor]);
+        if (invisible) {
+            UIColor *ref = nil;
+            for (int r = 0; r < SSBtnRoleCount && !ref; r++) {
+                if (r == SSBtnRoleChat) continue;
+                UIView *b = SSRoleView((SSBtnRole)r, barV);
+                if (!b || b.hidden || b.alpha < 0.01) continue;
+                UIView *rl = SSLabelViewOf(b);
+                if ([rl isKindOfClass:[UILabel class]] && ((UILabel *)rl).textColor) {
+                    UIColor *c = ((UILabel *)rl).textColor;
+                    if (CGColorGetAlpha(c.CGColor) >= 0.05) ref = c;   // 参考色必须本身可见
                 }
             }
+            if (!ref) ref = [UIColor labelColor];
+            cl.textColor = ref;
+            SSLog(@"chat label: 字色不可见 %@ -> 修正为 %@", cur, ref);
         }
     }
-    [barV bringSubviewToFront:chatBtn];              // 防同层浮层遮挡
+    [chatBtn bringSubviewToFront:lv];            // 只在按钮内部置顶，不动底栏按钮顺序
 }
 
 static void SSRelayoutTabBarWithButtons(id bar, NSArray<UIView *> *btns) {
@@ -832,8 +953,8 @@ static void SSRelayoutTabBarWithButtons(id bar, NSArray<UIView *> *btns) {
     CGFloat W = SSBarWidth(bar);
     if (!btns) btns = SSOrderedTabBarButtons(barV);
 
-    CGFloat   target[3] = { W * (1.0 / 6.0), W * 0.5, W * (5.0 / 6.0) };
-    NSInteger idxMap[3] = { 1, 3, 4 };            // 广场 / 聊天 / 自己（序号兜底用）
+    // 先按文案归类（星球/广场·刷新/聊天/自己），再**按角色**摆位。
+    SSClassifyRoles(barV, btns);
 
     // 移动 tab 按钮本体（承载文字 + 点击区）。注意：可见图标**不是**按钮的子视图，
     // 是 SOTabBar 自己绝对定位的 Lottie/头像视图，所以下面还要单独挪图标（SSRelayoutTabBarIcons），
@@ -846,33 +967,23 @@ static void SSRelayoutTabBarWithButtons(id bar, NSArray<UIView *> *btns) {
         if (fabs(_f.origin.x - _nx) > 0.5) { _f.origin.x = _nx; _v.frame = _f; } \
     } while (0)
 
-    // 优先按文案定位（刷新态下广场文案会变成「刷新」，也认作广场）；找不到的用序号兜底。
-    BOOL found[3] = { NO, NO, NO };
-    if (btns.count >= 5) {
-        for (UIView *sv in btns) {
-            NSString *lab = SSButtonLabelText(sv);
-            if (!lab.length) continue;
-            int i = -1;
-            if ([lab isEqualToString:@"广场"] || [lab isEqualToString:@"刷新"]) i = 0;
-            else if ([lab isEqualToString:@"聊天"]) i = 1;
-            else if ([lab isEqualToString:@"自己"]) i = 2;
-            if (i < 0 || found[i]) continue;
-            found[i] = YES;
-            SS_MOVE_BTN(sv, target[i]);
+    // ⚠️ v1.30.0：**只按角色搬**，识别不到就保持原位（宁可不动，也绝不按序号猜 ——
+    //    序号一错就会把「自己」搬到正中，表现为「自己点不动」）。
+    static const SSBtnRole kMoveRoles[3] = { SSBtnRoleSquare, SSBtnRoleChat, SSBtnRoleMine };
+    static const CGFloat   kMoveFrac[3]  = { 1.0 / 6.0, 0.5, 5.0 / 6.0 };
+    for (int i = 0; i < 3; i++) {
+        UIView *v = SSRoleView(kMoveRoles[i], barV);
+        if (!v) {
+            SSLogOnce([NSString stringWithFormat:@"unresolved-%s", kRoleName[kMoveRoles[i]]],
+                      @"relayout: 角色 %s 未识别 → 保持原位（不猜）", kRoleName[kMoveRoles[i]]);
+            continue;
         }
-        for (int i = 0; i < 3; i++) {
-            if (found[i]) continue;
-            SS_MOVE_BTN(btns[idxMap[i]], target[i]);
-        }
-    } else if (btns.count >= 3) {
-        for (int i = 0; i < 3 && i < (int)btns.count; i++) {
-            SS_MOVE_BTN(btns[i], target[i]);
-        }
+        SS_MOVE_BTN(v, W * kMoveFrac[i]);
     }
     #undef SS_MOVE_BTN
 
-    // 「聊天」文字保持可见（改字色 + 置顶 + 兜 hidden/alpha）。
-    SSEnsureChatLabelVisible(barV, btns);
+    // 「聊天」文字保持可见（只在字色不可见时纠正 + 按钮内置顶 + 兜 hidden/alpha）。
+    SSEnsureChatLabelVisible(barV);
 
     // 图标/头像跟按钮一起走（关键：否则图标留在 5 等分位，中间 0.5W 点不动）
     SSRelayoutTabBarIcons(barV);
@@ -887,13 +998,67 @@ static void SSRelayoutTabBarWithButtons(id bar, NSArray<UIView *> *btns) {
     SSInstallTapGesture(barV);
 }
 
-// 每轮 layout 一次到位：按钮列表只扫一遍，hiding 与 relayout 复用同一份。
+// 诊断快照（仅 log=1 时写，且**状态不变就不写** ⇒ 不会刷日志）：
+//   ① 四个角色的按钮位置/hidden/alpha/交互；
+//   ② 「自己」按钮**中心**的命中链 —— 一眼看出它是被自己按钮接住，还是被某个浮层吃掉。
+//      （「自己点不动」只要复现一次，这行日志就能判定是「按钮被搬走」还是「被遮挡」。）
+static NSString *SSHitChain(UIView *v) {
+    NSMutableString *s = [NSMutableString string];
+    int n = 0;
+    for (UIView *cur = v; cur && n < 5; cur = cur.superview, n++) {
+        if (n) [s appendString:@" < "];
+        [s appendFormat:@"%@", NSStringFromClass([cur class])];
+    }
+    return s.length ? s : @"(nil)";
+}
+
+static void SSLogBarState(UIView *barV) {
+    if (!kVerboseLog) return;
+    NSMutableString *sig = [NSMutableString string];
+    for (int r = 0; r < SSBtnRoleCount; r++) {
+        UIView *v = SSRoleView((SSBtnRole)r, barV);
+        [sig appendFormat:@"%s:%@ ", kRoleName[r],
+            v ? [NSString stringWithFormat:@"x=%.1f hid=%d a=%.2f ui=%d",
+                 v.frame.origin.x, (int)v.hidden, (int)(v.alpha * 100), (int)v.userInteractionEnabled]
+              : @"(nil)"];
+    }
+    static NSString *last = nil;
+    if (last && [last isEqualToString:sig]) return;      // 状态没变 → 不写
+    last = [sig copy];
+    SSLog(@"BAR %@", sig);
+
+    UIView *mine = SSRoleView(SSBtnRoleMine, barV);
+    if (mine && mine.frame.size.width > 1.0) {
+        CGPoint c = [barV convertPoint:mine.center fromView:mine];
+        UIView *hit = [barV hitTest:c withEvent:nil];
+        BOOL ok = (hit == mine || [hit isDescendantOfView:mine]);
+        SSLog(@"BAR hit(自己中心 %.0f,%.0f) -> %@", c.x, c.y,
+              ok ? @"自己按钮(正常)" : [NSString stringWithFormat:@"%@ ⇒ 被它挡住/按钮不在此处！", SSHitChain(hit)]);
+    }
+    UIView *chat = SSRoleView(SSBtnRoleChat, barV);
+    if (chat && chat.frame.size.width > 1.0) {
+        CGPoint c = [barV convertPoint:chat.center fromView:chat];
+        UIView *hit = [barV hitTest:c withEvent:nil];
+        BOOL ok = (hit == chat || [hit isDescendantOfView:chat]);
+        SSLog(@"BAR hit(聊天中心 %.0f,%.0f) -> %@", c.x, c.y,
+              ok ? @"聊天按钮(正常)" : [NSString stringWithFormat:@"%@", SSHitChain(hit)]);
+    }
+    SSLog(@"BAR gestures=%lu", (unsigned long)barV.gestureRecognizers.count);
+    for (UIGestureRecognizer *g in barV.gestureRecognizers)
+        SSLog(@"BAR   gesture %@ en=%d", NSStringFromClass([g class]), (int)g.enabled);
+}
+
+// 每轮 layout 一次到位：按钮列表只扫一遍，hiding / relayout / neutralize 复用同一份。
 //（原来 hiding / relayout / neutralize 各自扫一遍 subviews，是底栏最热路径上的重复开销。）
 static void SSRefreshTabBar(id bar) {
     if (!bar || ![bar isKindOfClass:[UIView class]]) return;
-    NSArray<UIView *> *btns = SSOrderedTabBarButtons((UIView *)bar);
-    SSApplyTabBarHidingWithButtons(bar, btns);
-    SSRelayoutTabBarWithButtons(bar, btns);
+    UIView *barV = (UIView *)bar;
+    NSArray<UIView *> *btns = SSOrderedTabBarButtons(barV);
+    if (btns.count < 3) return;                 // 按钮还没建好 → 先不动，避免误伤
+    SSClassifyRoles(barV, btns);                // ① 先归类（角色表是全流程的判据）
+    SSApplyTabBarHidingWithButtons(bar, btns);  // ② 藏星球 / 发布
+    SSRelayoutTabBarWithButtons(bar, btns);     // ③ 按角色摆位 + 文字/图标/手势
+    SSLogBarState(barV);                        // ④ 诊断快照（log=1，去重）
 }
 
 #pragma mark - SOTabBar hooks
@@ -950,7 +1115,7 @@ static void (*orig_updateTabbarItemsTitleColor)(id, SEL);
 static void hook_updateTabbarItemsTitleColor(id self, SEL _cmd) {
     if (orig_updateTabbarItemsTitleColor) orig_updateTabbarItemsTitleColor(self, _cmd);
     if (!kRelayoutTabBar || ![self isKindOfClass:[UIView class]]) return;
-    SSEnsureChatLabelVisible((UIView *)self, SSOrderedTabBarButtons((UIView *)self));
+    SSEnsureChatLabelVisible((UIView *)self);
 }
 
 // 广场「刷新」态入口：Soul 走 -[SOTabBar setSquareTabbarUpdateStatus:] →
@@ -1214,7 +1379,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          NO);   // 日志默认关（干净版）；排查时 cfg 写 log=1
 
-        SSLog(@"=== SoulSlim v1.29.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.30.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
