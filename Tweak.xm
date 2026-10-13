@@ -1,44 +1,22 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.5.0  (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.6.0  (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
-//  功能：
-//   1) 底部栏「星球」      —— 隐藏真正的 UITabBarButton(星球)
-//   2) 底部栏「发布瞬间」  —— 隐藏中心位的 UITabBarButton
-//   3) 聊天输入栏 AI 灯泡  —— SOInputBar
-//   4) 输入文字自动弹「联想表情」—— SOAssociateEmoji* playShow
-//   5) 未开键盘时那一排功能（下午好啊/礼物/桌球/烛光晚餐/送他惊喜…）
-//                        —— SAKeyboardTopFuncListView（★ 只做「视觉淡出」，不动布局）
-//   6) 底部重排：广场(1/6) / 聊天(1/2) / 自己(5/6) 平均分布
-//   7) 默认进入「聊天」页（原来默认是「广场」）
+//  ───────────────────────────── 本版为「诊断 + 可远程 bisect」版 ─────────────
+//  v1.5.0 实机结论：高度归零取消后输入栏正常，但「聊天记录不在」依旧。
+//  老板新证据（关键）：**星球没修好的版本(v1.2)聊天记录是好的；星球修好之后(v1.3+)
+//  聊天记录就没了** ⇒ 元凶在「修星球」那一批改动里（隐藏 UITabBarButton / 重排 /
+//  默认进聊天 / SOTabBar 的 layoutSubviews hook），**不是**那排快捷功能。
 //
-//  ────────────────────────────────────────────────────────────────────────
-//  v1.5.0 —— 修复「聊天记录被干掉 + 点聊天框卡死 + 冷启动卡顿」
-//
-//   反汇编铁证（这条链解释了全部症状）：
-//       changeDisplayUIFrameWhenTopFuncListViewChange:tableFrame:
-//         └ [keyboardTopFuncListView viewHeight]      ← 这排的高度
-//             └ setCosTableViewHeightChange:          ← **聊天消息表格**的高度
-//                 └ [messageDisplayCenter updateDisplayUIFrame:]
-//                     └ scrollToBottomWithAnimated:
-//   ⇒ 聊天消息表格的高度是**直接用这排功能的高度算出来的**。
-//     所以：只要把这排的高度改成 0（v1.4.0 喂空数据 = 内容变空 ⇒ 高度 0；
-//     v1.4.1 直接 return 0 / frame.height=0），聊天表格就会被算崩 ⇒ 消息看不见。
-//     ——「干掉那排」与「保住聊天」在本 App 里是直接冲突的，只能视觉隐藏。
-//
-//   同时 v1.4.1 的 `layoutSubviews` 里改自身 frame 造成了死循环：
-//     约束布局视图 layoutSubviews 中改 frame ⇒ invalidate ⇒ layout ⇒ 又改 frame …
-//     点输入框弹键盘时必触发 ⇒「点聊天框卡死」；启动时同样 ⇒「冷启动卡很久」。
-//
-//   v1.5.0 做法：
-//     * 彻底删除 viewHeight hook 与 frame 改动（根除卡死）。
-//     * 那排功能：**完全不碰数据 / 不碰 frame / 不碰 hidden**，
-//       只在它 layoutSubviews 之后把它里面的 cell 设 alpha=0 + 关掉交互。
-//       ⇒ 高度/布局与原生完全一致（聊天表格不受影响），只是内容看不见、点不到。
-//     * 新增一次性只读布局 dump，用于确认聊天表格与那排的真实耦合关系。
-//
-//   说明：因为高度被聊天表格复用，本版**不再把那排的高度压成 0**（那样必崩聊天）。
-//   视觉上那排内容已不可见，但仍保留原生高度（一段空白带）。
+//  本版做两件事：
+//   1) 【可远程 bisect】所有功能开关改从沙盒文件读取：
+//        Documents/soulslim.cfg   (key=0/1, 缺省=开启)
+//        planet / publish / relayout / default_chat / topfunc / aigc / emoji
+//      ⇒ 改完 cfg 用 killall+uiopen 重启即可逐项排除，无需重新编译。
+//   2) 【完整视图树 dump】装载后 / tab 控制器出现后 / 延迟 2.5s / 6s 各 dump 一次：
+//        所有 UIWindow 的完整子视图树（类名 + frame + hidden + alpha），
+//        UIScrollView 附 contentSize/contentOffset，UITableView 附 sections/rows。
+//      ⇒ 直接看聊天页到底有没有消息列表、行数是多少、被谁挡了。
 // ============================================================================
 
 #import <Foundation/Foundation.h>
@@ -48,16 +26,44 @@
 #include <substrate.h>
 #include <unistd.h>
 
-#pragma mark - 开关
+#pragma mark - 开关（从 Documents/soulslim.cfg 读取；缺省=开启）
+
+static NSString *SSCfgPath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/soulslim.cfg"];
+}
+
+static NSDictionary *SSFlags(void) {
+    static NSDictionary *d = nil;
+    if (d) return d;
+    NSMutableDictionary *m = [NSMutableDictionary dictionary];
+    NSString *s = [NSString stringWithContentsOfFile:SSCfgPath() encoding:NSUTF8StringEncoding error:NULL];
+    for (NSString *raw in [s componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+        NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (!line.length || [line hasPrefix:@"#"]) continue;
+        NSRange eq = [line rangeOfString:@"="];
+        if (eq.location == NSNotFound) continue;
+        NSString *k = [[line substringToIndex:eq.location] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        NSString *v = [[line substringFromIndex:eq.location + 1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (k.length) m[k] = v;
+    }
+    d = m; return d;
+}
+
+static BOOL SSFlag(NSString *k, BOOL def) {
+    id v = SSFlags()[k];
+    if (!v) return def;
+    return [v integerValue] != 0;
+}
 
 static BOOL kHidePlanet     = YES;
 static BOOL kHidePublish    = YES;
 static BOOL kHideAIGCBtn    = YES;
 static BOOL kHideEmojiAssoc = YES;
-static BOOL kHideTopFunc    = YES;   // 未开键盘时那一排功能（仅视觉隐藏）
-static BOOL kRelayoutTabBar = YES;   // 广场/聊天/自己 平均分布
-static BOOL kDefaultToChat  = YES;   // 默认进入「聊天」
+static BOOL kHideTopFunc    = YES;
+static BOOL kRelayoutTabBar = YES;
+static BOOL kDefaultToChat  = YES;
 static BOOL kVerboseLog     = YES;
+static BOOL kDiag           = YES;
 
 #pragma mark - 日志
 
@@ -76,6 +82,12 @@ static void SSLog(NSString *fmt, ...) {
     if (f) { fputs(line.UTF8String, f); fclose(f); }
 }
 
+static void SSLogBlock(NSString *block) {
+    for (NSString *line in [block componentsSeparatedByString:@"\n"]) {
+        if (line.length) SSLog(@"%@", line);
+    }
+}
+
 #pragma mark - 工具
 
 static id SSCall0(id obj, NSString *selName) {
@@ -92,7 +104,6 @@ static void SSHideView(id v) {
     view.userInteractionEnabled = NO;
 }
 
-// 取一个 UITabBarButton 的文案（其内部 UITabBarButtonLabel）
 static NSString *SSButtonLabelText(UIView *btn) {
     for (UIView *sv in btn.subviews) {
         id t = SSCall0(sv, @"text");
@@ -123,7 +134,6 @@ static CGFloat SSBarWidth(id bar) {
 
 #pragma mark - 底部栏：隐藏星球 / 发布
 
-/// 隐藏星球 / 发布（作用在真正的 UITabBarButton 上，这是唯一可点/可见目标）
 static void SSApplyTabBarHiding(id bar) {
     if (!bar || ![bar isKindOfClass:[UIView class]]) return;
     UIView *barV = (UIView *)bar;
@@ -138,7 +148,6 @@ static void SSApplyTabBarHiding(id bar) {
             SSHideView(sv);
             continue;
         }
-        // 发布位 = 无文案 且 位于 bar 中心附近（凸起大按钮）
         if (kHidePublish && (lab == nil || lab.length == 0) &&
             fabs(sv.center.x - barCenterX) < 60.0) {
             if (!sv.hidden) SSLog(@"hide publish/center button");
@@ -147,7 +156,6 @@ static void SSApplyTabBarHiding(id bar) {
         }
     }
 
-    // 叠加在按钮上的 Lottie 装饰图标也一并隐藏（属性直取）
     if (kHidePlanet) {
         SSHideView(SSCall0(bar, @"firstItem_select"));
         SSHideView(SSCall0(bar, @"firstItem_unselect"));
@@ -168,7 +176,6 @@ static void SSRelayoutTabBar(id bar) {
     NSString *titles[3] = { @"广场", @"聊天", @"自己" };
     CGFloat   target[3] = { W * (1.0 / 6.0), W * 0.5, W * (5.0 / 6.0) };
 
-    // 1) 移动系统按钮本体（bar 坐标系）
     for (UIView *sv in barV.subviews) {
         if (!SSIsTabBarButton(sv)) continue;
         NSString *lab = SSButtonLabelText(sv);
@@ -185,13 +192,12 @@ static void SSRelayoutTabBar(id bar) {
         }
     }
 
-    // 2) 移动叠加的 Lottie 图标（属性直取）
     NSArray *groups = @[
         @[ SSCall0(bar, @"secondItem_select") ?: [NSNull null],
-           SSCall0(bar, @"secondItem_unselect") ?: [NSNull null] ],   // 广场
+           SSCall0(bar, @"secondItem_unselect") ?: [NSNull null] ],
         @[ SSCall0(bar, @"fourthItem_select") ?: [NSNull null],
-           SSCall0(bar, @"fourthItem_unselect") ?: [NSNull null] ],   // 聊天
-        @[ SSCall0(bar, @"userItem") ?: [NSNull null] ],              // 自己
+           SSCall0(bar, @"fourthItem_unselect") ?: [NSNull null] ],
+        @[ SSCall0(bar, @"userItem") ?: [NSNull null] ],
     ];
     for (int i = 0; i < 3; i++) {
         for (id iv in groups[i]) {
@@ -205,11 +211,10 @@ static void SSRelayoutTabBar(id bar) {
     }
 }
 
-#pragma mark - SOTabBar hooks（底部栏唯一入口）
+#pragma mark - SOTabBar hooks
 
 static BOOL gInTabBarLayout = NO;
 
-// 初次创建 Lottie items 后立刻应用一次
 static void (*orig_setupTabBarLottieItems)(id, SEL);
 static void hook_setupTabBarLottieItems(id self, SEL _cmd) {
     orig_setupTabBarLottieItems(self, _cmd);
@@ -217,7 +222,6 @@ static void hook_setupTabBarLottieItems(id self, SEL _cmd) {
     SSRelayoutTabBar(self);
 }
 
-// ★ 布局后重压：系统每次重排后，我们再修正一次（否则隐藏/位置会被系统拉回）
 static void (*orig_tabBarLayoutSubviews)(id, SEL);
 static void hook_tabBarLayoutSubviews(id self, SEL _cmd) {
     orig_tabBarLayoutSubviews(self, _cmd);
@@ -228,13 +232,65 @@ static void hook_tabBarLayoutSubviews(id self, SEL _cmd) {
     gInTabBarLayout = NO;
 }
 
+#pragma mark - 诊断：完整视图树 dump
+
+static void SSDescribeNode(UIView *v, int depth, NSMutableString *out, int *count) {
+    if (*count > 500 || depth > 14) return;
+    (*count)++;
+    NSString *cn = NSStringFromClass([v class]);
+    NSMutableString *extra = [NSMutableString string];
+    if ([v isKindOfClass:[UIScrollView class]]) {
+        UIScrollView *sv = (UIScrollView *)v;
+        [extra appendFormat:@" content=%@ off=%@",
+            NSStringFromCGSize(sv.contentSize), NSStringFromCGPoint(sv.contentOffset)];
+    }
+    if ([v isKindOfClass:[UITableView class]]) {
+        UITableView *tv = (UITableView *)v;
+        NSInteger secs = [tv numberOfSections];
+        NSMutableString *rows = [NSMutableString string];
+        for (NSInteger i = 0; i < secs && i < 4; i++) {
+            [rows appendFormat:@"%ld,", (long)[tv numberOfRowsInSection:i]];
+        }
+        [extra appendFormat:@" secs=%ld rows=[%@]", (long)secs, rows];
+    }
+    [out appendFormat:@"%*s%@ f=%@ h=%d a=%.1f%@\n",
+        depth * 2, "", cn, NSStringFromCGRect(v.frame), v.hidden, v.alpha, extra];
+    for (UIView *sv in v.subviews) SSDescribeNode(sv, depth + 1, out, count);
+}
+
+static void SSRunLayoutDump(NSString *tag) {
+    NSMutableString *out = [NSMutableString stringWithFormat:@"\n==== dump[%@] ====", tag];
+    NSArray<UIWindow *> *wins = [UIApplication sharedApplication].windows;
+    for (NSUInteger i = 0; i < wins.count; i++) {
+        UIWindow *w = wins[i];
+        [out appendFormat:@"\n-- window[%lu] %@ key=%d hidden=%d --",
+            (unsigned long)i, NSStringFromClass([w class]), w.isKeyWindow, w.hidden];
+        int count = 0;
+        SSDescribeNode(w, 0, out, &count);
+    }
+    [out appendString:@"\n==== dump end ===="];
+    SSLogBlock(out);
+}
+
 #pragma mark - NewTabBarController hooks
 
-// 默认进入「聊天」：首次出现后强制切到聊天 tab
+static void SSLogTabVCs(id ctrl) {
+    if (![ctrl isKindOfClass:[UITabBarController class]]) return;
+    UITabBarController *tc = (UITabBarController *)ctrl;
+    NSMutableString *s = [NSMutableString string];
+    NSArray *vcs = tc.viewControllers;
+    for (NSInteger i = 0; i < (NSInteger)vcs.count; i++) {
+        [s appendFormat:@"[%ld]%@ ", (long)i, NSStringFromClass([vcs[i] class])];
+    }
+    SSLog(@"tabVCs: %@ | selected=%ld (%@)", s, (long)tc.selectedIndex,
+          NSStringFromClass([tc.selectedViewController class]));
+}
+
 static void SSForceDefaultTab(id ctrl) {
     static int attempts = 0;
     if (!kDefaultToChat || attempts >= 3) return;
     if (![ctrl isKindOfClass:[UITabBarController class]]) return;
+    attempts++;
     UITabBarController *tc = (UITabBarController *)ctrl;
     NSArray *items = tc.tabBar.items;
     NSInteger idx = NSNotFound;
@@ -256,59 +312,27 @@ static void SSForceDefaultTab(id ctrl) {
         SSLog(@"force default tab -> %ld", (long)idx);
         tc.selectedIndex = idx;
     }
-    attempts++;
-}
-
-// ---- 一次性只读布局 dump（诊断用，跑完即可删） ----
-static void SSDumpView(UIView *v, int depth, NSMutableString *out, int *count) {
-    if (depth > 8 || *count > 140) return;
-    NSString *cn = NSStringFromClass([v class]);
-    BOOL interesting = [cn containsString:@"TopFunc"] ||
-                       [cn containsString:@"InputBar"] ||
-                       [cn containsString:@"TableView"] ||
-                       [cn containsString:@"CollectionView"] ||
-                       [v isKindOfClass:[UIScrollView class]];
-    if (interesting) {
-        (*count)++;
-        NSMutableString *extra = [NSMutableString string];
-        if ([v isKindOfClass:[UIScrollView class]]) {
-            UIScrollView *sv = (UIScrollView *)v;
-            [extra appendFormat:@" content=%@ offset=%@",
-                NSStringFromCGSize(sv.contentSize), NSStringFromCGPoint(sv.contentOffset)];
-        }
-        [out appendFormat:@"%@ frame=%@ hidden=%d alpha=%.2f%@\n",
-            cn, NSStringFromCGRect(v.frame), v.hidden, v.alpha, extra];
-    }
-    for (UIView *sv in v.subviews) SSDumpView(sv, depth + 1, out, count);
-}
-
-static void SSRunLayoutDump(void) {
-    UIWindow *w = nil;
-    for (UIWindow *win in [UIApplication sharedApplication].windows) {
-        if (win.isKeyWindow) { w = win; break; }
-    }
-    if (!w) w = [UIApplication sharedApplication].windows.firstObject;
-    if (!w) { SSLog(@"layout dump: no window"); return; }
-    NSMutableString *out = [NSMutableString stringWithString:@"\n==== layout dump ===="];
-    int count = 0;
-    SSDumpView(w, 0, out, &count);
-    [out appendString:@"\n==== dump end ===="];
-    SSLog(@"%@", out);
 }
 
 static void (*orig_tabCtrlViewDidAppear)(id, SEL, BOOL);
 static void hook_tabCtrlViewDidAppear(id self, SEL _cmd, BOOL animated) {
     orig_tabCtrlViewDidAppear(self, _cmd, animated);
+    SSLogTabVCs(self);
     SSForceDefaultTab(self);
     __block id c = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ SSForceDefaultTab(c); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ SSForceDefaultTab(c); });
 
-    static BOOL dumped = NO;
-    if (!dumped) {
-        dumped = YES;
+    static BOOL scheduled = NO;
+    if (!scheduled && kDiag) {
+        scheduled = YES;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            SSRunLayoutDump();
+            SSLogTabVCs(c);
+            SSRunLayoutDump(@"2.5s");
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            SSLogTabVCs(c);
+            SSRunLayoutDump(@"6.0s");
         });
     }
 }
@@ -342,10 +366,8 @@ static void hook_gcKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc)
 static void (*orig_vrKb_request)(id, SEL, id);
 static void hook_vrKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc) return; orig_vrKb_request(self, _cmd, text); }
 
-#pragma mark - 快捷功能条 hooks（★ 未开键盘时那一排功能：只做视觉淡出）
+#pragma mark - 快捷功能条（只视觉淡出）
 
-// 只把 cell 变透明 + 关交互；**不改数据、不改 frame、不改 hidden** ——
-// 保证这排的高度与原生完全一致（聊天消息表格靠它的高度算，动高度必崩聊天）。
 static void SSFadeTopFuncCells(UIView *v) {
     for (UIView *sv in v.subviews) {
         NSString *cn = NSStringFromClass([sv class]);
@@ -382,24 +404,33 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
 
 %ctor {
     @autoreleasepool {
-        SSLog(@"=== SoulSlim v1.5.0 loaded (pid=%d) ===", getpid());
+        // ---- 先读沙盒开关（缺省=全开；写 Documents/soulslim.cfg 可逐项关闭）----
+        kHidePlanet     = SSFlag(@"planet",       YES);
+        kHidePublish    = SSFlag(@"publish",      YES);
+        kRelayoutTabBar = SSFlag(@"relayout",     YES);
+        kDefaultToChat  = SSFlag(@"default_chat", YES);
+        kHideTopFunc    = SSFlag(@"topfunc",      YES);
+        kHideAIGCBtn    = SSFlag(@"aigc",         YES);
+        kHideEmojiAssoc = SSFlag(@"emoji",        YES);
+        kDiag           = SSFlag(@"diag",         YES);
 
-        // ---- 底部栏（唯一入口：layoutSubviews 每次布局后重压）----
+        SSLog(@"=== SoulSlim v1.6.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d diag=%d",
+              kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
+              kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kDiag);
+
         Class tabBar = SSClass(@"SOTabBar");
         SSHook(tabBar, @"_setupTabBarLottieItems", (IMP)&hook_setupTabBarLottieItems, (IMP *)&orig_setupTabBarLottieItems);
         SSHook(tabBar, @"layoutSubviews",          (IMP)&hook_tabBarLayoutSubviews,     (IMP *)&orig_tabBarLayoutSubviews);
 
-        // ---- 默认进入聊天 ----
         SSHook(SSClass(@"NewTabBarController"), @"viewDidAppear:",
                (IMP)&hook_tabCtrlViewDidAppear, (IMP *)&orig_tabCtrlViewDidAppear);
 
-        // ---- AI 灯泡 ----
         Class inputBar = SSClass(@"SOInputBar");
         SSHook(inputBar, @"setShowAIGCChatTopicBtn:", (IMP)&hook_setShowAIGCChatTopicBtn, (IMP *)&orig_setShowAIGCChatTopicBtn);
         SSHook(inputBar, @"showAIGCChatTopicBtn",     (IMP)&hook_showAIGCChatTopicBtn,     (IMP *)&orig_showAIGCChatTopicBtn);
         SSHook(inputBar, @"aigcChatTopicAction",      (IMP)&hook_aigcChatTopicAction,      (IMP *)&orig_aigcChatTopicAction);
 
-        // ---- 联想表情 ----
         Class assocShow = SSClass(@"SOAssociateEmojiShowView");
         SSHook(assocShow, @"playShow", (IMP)&hook_assocShow_playShow, (IMP *)&orig_assocShow_playShow);
         SSHook(assocShow, @"updateShowViewWithEmojiModels:EmojiKey:",           (IMP)&hook_assocShow_updateEmoji, (IMP *)&orig_assocShow_updateEmoji);
@@ -412,7 +443,6 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(SSClass(@"SOGCChatKeyBoardView"),    @"requestEmojiAssociateWithText:", (IMP)&hook_gcKb_request, (IMP *)&orig_gcKb_request);
         SSHook(SSClass(@"SOVoiceRoomKeyboardView"), @"requestEmojiAssociateWithText:", (IMP)&hook_vrKb_request, (IMP *)&orig_vrKb_request);
 
-        // ---- 未开键盘时那一排功能（★ 只视觉淡出，绝不改高度/数据/布局）----
         Class topFuncView = SSClass(@"SAKeyboardTopFuncListView");
         SSHook(topFuncView, @"layoutSubviews", (IMP)&hook_topFuncList_layoutSubviews, (IMP *)&orig_topFuncList_layoutSubviews);
     }
