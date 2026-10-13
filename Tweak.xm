@@ -1,6 +1,31 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.15.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.16.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.16.0：底栏图标跟随重排 + 消加载延迟 + 防重建 + 禁用单聊页右滑进空间 ──
+//   1) 底栏「图标位置不对 / 中间聊天点不动」根治：
+//      SOTabBar 的可见图标不是系统按钮的图，而是它自己 addSubview 上去的绝对定位子视图：
+//        · _createLottieTabBarItemWithDisappear:widthScale:lottieName:
+//          每个 28×28，center = ( widthScale * 屏宽/5 , 19 )，widthScale 0.5/1.5/2.5/3.5
+//          → 槽位 0/1/2/3（0.1W/0.3W/0.5W/0.7W）
+//        · _setupTabBarUserItem：自己头像容器 30×30，center = (4.5*W/5+0.5, 19) → 0.9W
+//        它们只在创建时定位一次、之后永不重排。v1.15 只挪了系统 UITabBarButton（文字+点击），
+//        图标没跟着挪 → 图标与文字/点击区错位；中间 0.5W 原属「发布」那格、占位吃掉触摸 →
+//        聊天按钮被挪到正中却点不动。
+//        本版把图标/头像也一起挪到 1/6 · 1/2 · 5/6，并隐藏 firstItem(星球)/secondItem(发布)。
+//        槽位↔tab：firstItem=星球(0)、partyItem=广场(1)、secondItem=发布(2)、
+//                  fourthItem=聊天(3)、userItem=自己(4)。
+//   2) 防重建：Soul 切 tab / 改主题 / 上传态会重跑 Lottie 显隐与重建，故在
+//      _setupTabBarLottieItems / layoutSubviews / _updateTabBarLottieItems / updateUI /
+//      updateUIWithNeedLoad: / playAnimationAppearIndex:disappearIndex: 之后都重摆一次。
+//   3) 消延迟：chat_reload 由「固定 2s 一次」改为 0.3 / 0.9 / 1.8s 三次重试。
+//   4) 新功能：禁用「单聊页右滑进入对方空间」——
+//      该手势在 -[SOPrivateChatViewController createUI] 里用 initWithActionBlock: 创建、
+//      setDirection:2（右），加到 self.view；动作块调 sopc_handleSwipeToTargetHomePage。
+//      本版：在单聊页出现时把 self.view 上 direction==2 的手势 setEnabled:NO，
+//      并把 sopc_handleSwipeToTargetHomePage 直接吞掉（双保险）。
+//      左滑返回聊天列表（addBackSwipeGesture，direction 1）不动。
+//      cfg home_swipe=0 可关闭本功能。
 //
 //  ── v1.15.0：删掉「启动遮罩 / 延迟切换 / 全部诊断探针」，改为「默认就落聊天页」 ──
 //  老板指令：遮罩会黑屏半天、列表仍不显示，把刚加的那些全部去掉；
@@ -30,9 +55,10 @@
 //
 //  cfg 开关（沙盒 Documents/soulslim.cfg，key=数值，缺省见下）：
 //    planet=1 publish=1 relayout=1 default_chat=1 topfunc=1 aigc=1 emoji=1
-//    chat_reload=1 diag=1
+//    chat_reload=1 diag=1 home_swipe=1
 //    aigc 子开关：aigc_get / aigc_set / aigc_hide / aigc_action（缺省=1）
 //  临时想回到「落广场、不折腾」：写 default_chat=0 即可，其余功能不受影响。
+//  想恢复单聊页右滑进空间：写 home_swipe=0。
 // ============================================================================
 
 #import <Foundation/Foundation.h>
@@ -79,7 +105,8 @@ static BOOL kHideEmojiAssoc = YES;
 static BOOL kHideTopFunc    = YES;
 static BOOL kRelayoutTabBar = YES;
 static BOOL kDefaultToChat  = YES;   // 默认落聊天页（启动期改写 App 的 tab 选择）
-static BOOL kChatReload     = YES;   // 聊天列表页出现后补一次数据重载
+static BOOL kChatReload     = YES;   // 聊天列表页出现后补数据重载（多次重试）
+static BOOL kBlockHomeSwipe = YES;   // 禁用单聊页「右滑进入对方空间」
 static BOOL kVerboseLog     = YES;
 static BOOL kDiag           = YES;
 
@@ -195,10 +222,45 @@ static void SSApplyTabBarHiding(id bar) {
     if (kHidePublish) {
         SSHideView(SSCall0(bar, @"publishItem"));
         SSHideView(SSCall0(bar, @"publishImgView"));
+        // 发布那一格自己的 Lottie（secondItem，槽2 = 正中）——必须一起藏，
+        // 否则它占着 0.5W 吃触摸，导致「聊天按钮挪到正中却点不动」。
+        SSHideView(SSCall0(bar, @"secondItem_select"));
+        SSHideView(SSCall0(bar, @"secondItem_unselect"));
     }
 }
 
 #pragma mark - 底部栏：重排（广场1/6 · 聊天1/2 · 自己5/6）
+
+// 可见图标（SOTabBar 自己的绝对定位子视图）也要跟着按钮挪，否则图标与文字/点击区错位：
+//   partyItem_*       = 广场（原槽1 = 0.3W）
+//   fourthItem_*      = 聊天（原槽3 = 0.7W）
+//   userItem          = 自己（头像容器 30×30，原 0.9W）
+//   secondItem_upload = 广场「刷新」态图标（Soul 自己放在槽2 = 0.5W）
+// 只改 center.x，保留各自 center.y（Lottie 是 19，头像也是 19）。
+static void SSMoveIconCenterX(id v, CGFloat cx) {
+    if (!v || ![v isKindOfClass:[UIView class]]) return;
+    CGPoint c = ((UIView *)v).center;
+    if (fabs(c.x - cx) > 0.5) { c.x = cx; ((UIView *)v).center = c; }
+}
+
+static void SSRelayoutTabBarIcons(id bar) {
+    if (!bar || ![bar isKindOfClass:[UIView class]]) return;
+    CGFloat W = SSBarWidth(bar);
+    CGFloat xP = W * (1.0 / 6.0);
+    CGFloat xC = W * 0.5;
+    CGFloat xM = W * (5.0 / 6.0);
+
+    SSMoveIconCenterX(SSCall0(bar, @"partyItem_select"),   xP);
+    SSMoveIconCenterX(SSCall0(bar, @"partyItem_unselect"), xP);
+
+    SSMoveIconCenterX(SSCall0(bar, @"fourthItem_select"),   xC);
+    SSMoveIconCenterX(SSCall0(bar, @"fourthItem_unselect"), xC);
+
+    SSMoveIconCenterX(SSCall0(bar, @"userItem"), xM);
+
+    // 广场那块「刷新」态图标，跟着广场走
+    SSMoveIconCenterX(SSCall0(bar, @"secondItem_upload"), xP);
+}
 
 static void SSRelayoutTabBar(id bar) {
     if (!kRelayoutTabBar || ![bar isKindOfClass:[UIView class]]) return;
@@ -210,9 +272,10 @@ static void SSRelayoutTabBar(id bar) {
     NSInteger idxMap[3] = { 1, 3, 4 };            // 广场 / 聊天 / 自己
     NSString *names[3]  = { @"广场", @"聊天", @"自己" };
 
-    // 只移动 tab 按钮本体（图标是它的子视图，会自动跟随）。
-    // 切勿再去移动图标视图 —— 图标 center 是相对按钮的坐标，按整条 bar 的坐标设会把它甩出按钮，
-    // 双击广场刷新（该 tab 文案临时变「刷新」、按钮重建）时就表现为底栏错乱。
+    // 移动 tab 按钮本体（承载文字 + 点击区）。注意：可见图标**不是**按钮的子视图，
+    // 是 SOTabBar 自己绝对定位的 Lottie/头像视图，所以下面还要单独挪图标（SSRelayoutTabBarIcons），
+    // 两者必须挪到同一批坐标，否则图标与文字/点击区错位。
+    // （切勿按整条 bar 的坐标去设置「按钮内部图标子视图」的 center —— 那是相对按钮的坐标，会甩飞。）
     #define SS_MOVE_BTN(sv, tcx) do { \
         UIView *_v = (sv); \
         CGRect _f = _v.frame; \
@@ -244,6 +307,9 @@ static void SSRelayoutTabBar(id bar) {
         }
     }
     #undef SS_MOVE_BTN
+
+    // 图标/头像跟按钮一起走（关键：否则图标留在 5 等分位，中间 0.5W 点不动）
+    SSRelayoutTabBarIcons(barV);
 }
 
 #pragma mark - SOTabBar hooks
@@ -265,6 +331,35 @@ static void hook_tabBarLayoutSubviews(id self, SEL _cmd) {
     SSApplyTabBarHiding(self);
     SSRelayoutTabBar(self);
     gInTabBarLayout = NO;
+}
+
+// 防重建：Soul 重建/刷新 Lottie、切主题、切 tab、进上传态时都会重摆这些图标，
+// 每次跑完原实现后我们都再纠正一次隐藏 + 位置。
+static void (*orig_updateTabBarLottieItems)(id, SEL);
+static void hook_updateTabBarLottieItems(id self, SEL _cmd) {
+    if (orig_updateTabBarLottieItems) orig_updateTabBarLottieItems(self, _cmd);
+    SSApplyTabBarHiding(self);
+    SSRelayoutTabBar(self);
+}
+static void (*orig_tabBarUpdateUI)(id, SEL);
+static void hook_tabBarUpdateUI(id self, SEL _cmd) {
+    if (orig_tabBarUpdateUI) orig_tabBarUpdateUI(self, _cmd);
+    SSApplyTabBarHiding(self);
+    SSRelayoutTabBar(self);
+}
+static void (*orig_tabBarUpdateUIWithNeedLoad)(id, SEL, BOOL);
+static void hook_tabBarUpdateUIWithNeedLoad(id self, SEL _cmd, BOOL need) {
+    if (orig_tabBarUpdateUIWithNeedLoad) orig_tabBarUpdateUIWithNeedLoad(self, _cmd, need);
+    SSApplyTabBarHiding(self);
+    SSRelayoutTabBar(self);
+}
+// playAnimationAppearIndex:disappearIndex: 会按索引 setHidden: 各 Lottie（可能把发布/刷新的
+// 图标又放出来），跑完必须再纠正一次。
+static void (*orig_tabBarPlayAnimation)(id, SEL, NSInteger, NSInteger);
+static void hook_tabBarPlayAnimation(id self, SEL _cmd, NSInteger appear, NSInteger disappear) {
+    if (orig_tabBarPlayAnimation) orig_tabBarPlayAnimation(self, _cmd, appear, disappear);
+    SSApplyTabBarHiding(self);
+    SSRelayoutTabBar(self);
 }
 
 #pragma mark - 「默认落聊天页」：启动期改写 App 的 tab 选择
@@ -298,10 +393,9 @@ static void hook_selTabExt(id self, SEL _cmd, NSInteger type, BOOL up, id ext) {
 #pragma mark - 聊天列表「补救重载」
 
 // 死穴：聊天页若在 App 启动早期就激活，会话列表 VC 的 _fetchConversations 返回 0，
-// 之后**不会自动重试**。这里在聊天列表页出现后 2 秒，主动再调一次它自己的
-// _loadConversationList，把此时已就绪的会话数据重新灌进列表。
-// 只做一次，且仅在 default_chat 开启（早激活）时才需要。
-static BOOL gChatReloaded = NO;
+// 之后**不会自动重试**。这里在聊天列表页出现后按 0.3 / 0.9 / 1.8 秒重试几次
+// _loadConversationList，把此时已就绪的会话数据尽早灌进列表（v1.15 固定 2s 一次 → 可见延迟）。
+static BOOL gChatReloadScheduled = NO;
 static IMP  gOrigChatListViewDidAppear = NULL;
 
 static void hook_chatList_viewDidAppear_thenReload(id self, SEL _cmd, BOOL animated) {
@@ -309,24 +403,67 @@ static void hook_chatList_viewDidAppear_thenReload(id self, SEL _cmd, BOOL anima
     if (gOrigChatListViewDidAppear)
         ((void (*)(id, SEL, BOOL))gOrigChatListViewDidAppear)(self, _cmd, animated);
 
-    if (!kChatReload || !kDefaultToChat || gChatReloaded) return;
-    gChatReloaded = YES;
-    __weak id wvc = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        id vc = wvc;
-        if (!vc) return;
-        SEL s = NSSelectorFromString(@"_loadConversationList");
-        if ([vc respondsToSelector:s]) {
-            SSLog(@"chat_reload: re-invoke _loadConversationList (data should be ready now)");
-            ((void (*)(id, SEL))objc_msgSend)(vc, s);
-        } else {
-            SEL s2 = NSSelectorFromString(@"initData");
-            if ([vc respondsToSelector:s2]) {
-                SSLog(@"chat_reload: re-invoke initData");
-                ((void (*)(id, SEL))objc_msgSend)(vc, s2);
+    if (!kChatReload || !kDefaultToChat || gChatReloadScheduled) return;
+    gChatReloadScheduled = YES;
+
+    static const double kDelays[] = { 0.3, 0.9, 1.8 };
+    for (int i = 0; i < 3; i++) {
+        __weak id wvc = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kDelays[i] * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            id vc = wvc;
+            if (!vc) return;
+            SEL s = NSSelectorFromString(@"_loadConversationList");
+            if ([vc respondsToSelector:s]) {
+                SSLog(@"chat_reload[%d] @%.2fs: re-invoke _loadConversationList", i, kDelays[i]);
+                ((void (*)(id, SEL))objc_msgSend)(vc, s);
+            } else {
+                SEL s2 = NSSelectorFromString(@"initData");
+                if ([vc respondsToSelector:s2]) {
+                    SSLog(@"chat_reload[%d]: re-invoke initData", i);
+                    ((void (*)(id, SEL))objc_msgSend)(vc, s2);
+                }
             }
-        }
-    });
+        });
+    }
+}
+
+#pragma mark - 禁用「单聊页右滑进入对方空间」
+
+// 该手势在 -[SOPrivateChatViewController createUI] 里 initWithActionBlock: 创建、
+// setDirection:2（右）后 [self.view addGestureRecognizer:]；动作块调
+// sopc_handleSwipeToTargetHomePage（→ 报点 SoulMatchViewProfile → instant/legacy 打开对方主页）。
+// 左滑返回聊天列表是 addBackSwipeGesture（direction 1），保留不碰。
+static void SSDisableHomeSwipe(id vc) {
+    if (!kBlockHomeSwipe || ![vc isKindOfClass:[UIViewController class]]) return;
+    UIView *v = ((UIViewController *)vc).view;
+    if (!v) return;
+    NSInteger n = 0;
+    for (UIGestureRecognizer *g in [v.gestureRecognizers copy]) {
+        if (![g respondsToSelector:@selector(direction)]) continue;
+        NSInteger dir = ((NSInteger (*)(id, SEL))objc_msgSend)(g, @selector(direction));
+        if (dir == 2 && g.enabled) { g.enabled = NO; n++; }
+    }
+    if (n) SSLog(@"home_swipe: disabled %ld right-swipe recognizer(s) on %@",
+                 (long)n, NSStringFromClass([vc class]));
+}
+
+static void (*orig_pcViewWillAppear)(id, SEL, BOOL);
+static void hook_pcViewWillAppear(id self, SEL _cmd, BOOL animated) {
+    if (orig_pcViewWillAppear) orig_pcViewWillAppear(self, _cmd, animated);
+    SSDisableHomeSwipe(self);
+}
+static void (*orig_pcViewDidAppear)(id, SEL, BOOL);
+static void hook_pcViewDidAppear(id self, SEL _cmd, BOOL animated) {
+    if (orig_pcViewDidAppear) orig_pcViewDidAppear(self, _cmd, animated);
+    SSDisableHomeSwipe(self);
+}
+
+// 双保险：把右滑进空间的动作直接吞掉（该方法只有那条手势块会调）。
+static void (*orig_pcHandleSwipeHome)(id, SEL);
+static void hook_pcHandleSwipeHome(id self, SEL _cmd) {
+    if (kBlockHomeSwipe) { SSLog(@"home_swipe: blocked sopc_handleSwipeToTargetHomePage"); return; }
+    if (orig_pcHandleSwipeHome) orig_pcHandleSwipeHome(self, _cmd);
 }
 
 #pragma mark - SOInputBar hooks（AI 灯泡）
@@ -414,20 +551,27 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kHideAIGCBtn    = SSFlag(@"aigc",         YES);
         kHideEmojiAssoc = SSFlag(@"emoji",        YES);
         kChatReload     = SSFlag(@"chat_reload",  YES);
+        kBlockHomeSwipe = SSFlag(@"home_swipe",   YES);
         kDiag           = SSFlag(@"diag",         YES);
         kAigcGet        = SSFlag(@"aigc_get",     YES);
         kAigcSet        = SSFlag(@"aigc_set",     YES);
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.15.0 loaded (pid=%d) ===", getpid());
-        SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d diag=%d",
+        SSLog(@"=== SoulSlim v1.16.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d diag=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
-              kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kDiag);
+              kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kDiag);
 
         Class tabBar = SSClass(@"SOTabBar");
         SSHook(tabBar, @"_setupTabBarLottieItems", (IMP)&hook_setupTabBarLottieItems, (IMP *)&orig_setupTabBarLottieItems);
         SSHook(tabBar, @"layoutSubviews",          (IMP)&hook_tabBarLayoutSubviews,     (IMP *)&orig_tabBarLayoutSubviews);
+        // 防重建：这些也会重建/重摆 Lottie，跑完都纠正一次
+        SSHook(tabBar, @"_updateTabBarLottieItems",       (IMP)&hook_updateTabBarLottieItems,      (IMP *)&orig_updateTabBarLottieItems);
+        SSHook(tabBar, @"updateUI",                       (IMP)&hook_tabBarUpdateUI,              (IMP *)&orig_tabBarUpdateUI);
+        SSHook(tabBar, @"updateUIWithNeedLoad:",          (IMP)&hook_tabBarUpdateUIWithNeedLoad,  (IMP *)&orig_tabBarUpdateUIWithNeedLoad);
+        SSHook(tabBar, @"playAnimationAppearIndex:disappearIndex:",
+               (IMP)&hook_tabBarPlayAnimation, (IMP *)&orig_tabBarPlayAnimation);
 
         // 「默认落聊天页」：启动期改写 App 的 tab 选择
         SSHook(SSClass(@"NewTabBarController"), @"selectTabWithType:isUpload:withExtension:",
@@ -436,6 +580,13 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         // 聊天列表补救重载
         SSHook(SSClass(@"SOChatListViewController"), @"viewDidAppear:",
                (IMP)&hook_chatList_viewDidAppear_thenReload, (IMP *)&gOrigChatListViewDidAppear);
+
+        // 禁用单聊页「右滑进入对方空间」
+        Class pcvc = SSClass(@"SOPrivateChatViewController");
+        SSHook(pcvc, @"viewWillAppear:", (IMP)&hook_pcViewWillAppear, (IMP *)&orig_pcViewWillAppear);
+        SSHook(pcvc, @"viewDidAppear:",  (IMP)&hook_pcViewDidAppear,  (IMP *)&orig_pcViewDidAppear);
+        SSHook(pcvc, @"sopc_handleSwipeToTargetHomePage",
+               (IMP)&hook_pcHandleSwipeHome, (IMP *)&orig_pcHandleSwipeHome);
 
         Class inputBar = SSClass(@"SOInputBar");
         SSHook(inputBar, @"setShowAIGCChatTopicBtn:", (IMP)&hook_setShowAIGCChatTopicBtn, (IMP *)&orig_setShowAIGCChatTopicBtn);

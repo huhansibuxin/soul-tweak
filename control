@@ -1,8 +1,8 @@
 Package: com.huhansibuxin.soulslim
 Name: SoulSlim
-Version: 1.15.0
+Version: 1.16.0
 Architecture: iphoneos-arm64
-Description: SOUL 精简：隐藏底部「星球」「发布瞬间」两个按钮、移除聊天输入栏 AI 灯泡、关闭输入联想表情、隐藏未开键盘那一排快捷功能（仅视觉）、底部重排为 广场/聊天/自己 平均分布，并让首页默认落在聊天页。v1.15.0 按老板要求彻底删除 v1.12~v1.14 的启动遮罩、延迟切换与全部会话列表诊断探针（遮罩会黑屏、列表仍不显示）；「默认进聊天」改为在启动期把 App 自己的 tab 选择改写成聊天页（走 App 正规入口 selectTabWithType:isUpload:withExtension:，type 4 = 聊天，只改写一次且限启动后 4 秒内）；并针对「启动早期激活聊天页时会话数据未就绪且不自动重试」的死穴，加一次聊天列表重载补救（chat_reload，默认开）。cfg 写 default_chat=0 可关闭默认进聊天，回到落广场。单 dylib，TrollFools 注入。
+Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、隐藏未开键盘那一排快捷功能（仅视觉）、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.16.0 修复底栏图标位置错乱与「中间聊天点不动」：SOTabBar 的可见图标是它自己绝对定位的 Lottie 子视图（按 屏宽/5×序号 排），v1.15 只挪了系统按钮没挪图标 —— 现把图标/头像也一起挪到 1/6·1/2·5/6 并隐藏发布那格的 Lottie；同时在切 tab/切主题/上传态等重建后自动纠正（防重建）。聊天列表补救重载改为 0.3/0.9/1.8 秒三次重试以消掉可见延迟。新增：单聊页右滑不再进入对方空间（把 self.view 上 direction==2 的手势禁用，并拦掉 sopc_handleSwipeToTargetHomePage），左滑返回聊天列表不受影响。cfg：home_swipe=0 可恢复右滑进空间，default_chat=0 可回到默认落广场。单 dylib，TrollFools 注入。
 Maintainer: huhansibuxin
 Author: huhansibuxin
 Section: Tweaks
