@@ -1,8 +1,8 @@
 Package: com.huhansibuxin.soulslim
 Name: SoulSlim
-Version: 1.17.0
+Version: 1.17.1
 Architecture: iphoneos-arm64
-Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、隐藏未开键盘那一排快捷功能（仅视觉）、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.17.0 修「广场进入刷新态后正中聊天点不动」：广场下滑会进刷新/上传态，Soul 走 setSquareTabbarUpdateStatus: → updateTabbarSquareUploadView: 把刷新图标 secondItem_upload（正中 0.5W，默认吃触摸）放出来，正好压住被挪到正中的「聊天」按钮 —— v1.16 只挂了 Lottie 重建入口、漏挂这条刷新链。现补挂全部刷新态入口（setSquareTabbarUpdateStatus: / updateTabbarSquareUploadView: / updateLottieTabBarItem / _setupTabBarPublishItem / _tryUpdateReleaseItemShow），跑完都重新纠正隐藏+位置；并加兜底：tab bar 里所有非按钮装饰子视图一律 userInteractionEnabled=NO，hitTest 自然穿透到按钮，不再依赖 z-order。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场。单 dylib，TrollFools 注入。
+Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、隐藏未开键盘那一排快捷功能（仅视觉）、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.17.1 修「广场往下滑进刷新态后正中聊天点不动」：广场下滑会进刷新/上传态，Soul 走 setSquareTabbarUpdateStatus: → updateTabbarSquareUploadView: 把刷新图标 secondItem_upload（正中 0.5W，默认吃触摸）放出来压住被挪到正中的「聊天」按钮。最小改法：只挂 updateTabbarSquareUploadView:，跑完把刷新图标挪到「广场」那格（1/6 最左）并禁掉其触摸，不再挡聊天。v1.17.0 补挂的一堆刷新钩子（签名没对上会闪退、图标丢失）+ 装饰去交互已全部撤掉。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场。单 dylib，TrollFools 注入。
 Maintainer: huhansibuxin
 Author: huhansibuxin
 Section: Tweaks

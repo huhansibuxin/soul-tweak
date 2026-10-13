@@ -1,18 +1,15 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.17.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.17.1 (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
-//  ── v1.17.0：修「广场进入刷新态后，正中聊天点不动」 ──
-//   根因：广场往下滑会进「刷新/上传」态，走的是
+//  ── v1.17.1：最小化修「广场刷新态后正中聊天点不动」 ──
+//   根因：广场往下滑进「刷新/上传」态，Soul 走
 //     -[SOTabBar setSquareTabbarUpdateStatus:] → -[SOTabBar updateTabbarSquareUploadView:]
 //   把刷新图标 secondItem_upload（_createLottie... widthScale=2.5 → 正中 0.5W，28×28，
-//   UIView 默认吃触摸）setHidden:NO 放出来。v1.16 只挂了 _setupTabBarLottieItems 等，
-//   没挂这条刷新链 → 刷新图标在正中冒出来，正好压住被挪到正中的「聊天」按钮 ⇒ 点聊天没反应
-//   （广场 1/6、自己 5/6 不重叠所以正常）。
-//   修法：① 补挂刷新态入口（setSquareTabbarUpdateStatus: / updateTabbarSquareUploadView: /
-//   updateLottieTabBarItem / _setupTabBarPublishItem / _tryUpdateReleaseItemShow），跑完全都重纠正；
-//   ② 加兜底 SSNeutralizeTabBarDecor：tab bar 里所有「非 tab 按钮」的直系子视图一律
-//   userInteractionEnabled=NO，hitTest 自然穿透到下面的按钮，不再依赖 z-order。
+//   UIView 默认吃触摸）setHidden:NO 放出来，正好压住被挪到正中的「聊天」按钮 ⇒ 点聊天没反应。
+//   最小改法：只挂 updateTabbarSquareUploadView: 一个方法 —— 跑完原实现后，把刷新图标挪到
+//   「广场」那格（1/6，最左）并设 userInteractionEnabled=NO，它就再也挡不住聊天。
+//   （v1.17.0 补挂的一堆刷新钩子 + 装饰去交互太多且签名没对上，会闪退 + 图标丢失，已全部撤掉。）
 //
 //  ── v1.16.0：底栏图标跟随重排 + 消加载延迟 + 防重建 + 禁用单聊页右滑进空间 ──
 //   1) 底栏「图标位置不对 / 中间聊天点不动」根治：
@@ -274,29 +271,6 @@ static void SSRelayoutTabBarIcons(id bar) {
     SSMoveIconCenterX(SSCall0(bar, @"secondItem_upload"), xP);
 }
 
-// 兜底：让 tab bar 里「所有非 tab 按钮」的直系子视图都不吃触摸。
-// 广场进入「刷新」态时，Soul 走 setSquareTabbarUpdateStatus: → updateTabbarSquareUploadView:
-// 把刷新图标 secondItem_upload（widthScale=2.5 → 正中 0.5W，28×28，UIView 默认吃触摸）放出来，
-// 正好压在挪到正中的「聊天」按钮上 ⇒ 点聊天没反应（广场 1/6、自己 5/6 不重叠所以正常）。
-// 把装饰视图统一置为非交互后，hitTest 会自然穿透到下面的按钮，且不依赖 z-order。
-// 同时确保三个可见按钮可交互（防止被别处关掉）。
-static void SSNeutralizeTabBarDecor(UIView *barV) {
-    if (!barV) return;
-    for (UIView *sv in barV.subviews) {
-        if (!SSIsTabBarButton(sv) && sv.userInteractionEnabled) {
-            sv.userInteractionEnabled = NO;
-        }
-    }
-    NSArray<UIView *> *btns = SSOrderedTabBarButtons(barV);
-    if (btns.count >= 5) {
-        NSInteger ids[3] = { 1, 3, 4 };   // 广场 / 聊天 / 自己
-        for (int i = 0; i < 3; i++) {
-            UIView *b = btns[ids[i]];
-            if (!b.hidden && !b.userInteractionEnabled) b.userInteractionEnabled = YES;
-        }
-    }
-}
-
 static void SSRelayoutTabBar(id bar) {
     if (!kRelayoutTabBar || ![bar isKindOfClass:[UIView class]]) return;
     UIView *barV = (UIView *)bar;
@@ -345,9 +319,6 @@ static void SSRelayoutTabBar(id bar) {
 
     // 图标/头像跟按钮一起走（关键：否则图标留在 5 等分位，中间 0.5W 点不动）
     SSRelayoutTabBarIcons(barV);
-
-    // 最后兜底：装饰视图一律不吃触摸，杜绝任何图标/浮层压住挪过来的按钮。
-    SSNeutralizeTabBarDecor(barV);
 }
 
 #pragma mark - SOTabBar hooks
@@ -400,36 +371,22 @@ static void hook_tabBarPlayAnimation(id self, SEL _cmd, NSInteger appear, NSInte
     SSRelayoutTabBar(self);
 }
 
-// 广场「刷新 / 上传」态入口 —— v1.16 漏挂这条链，导致刷新态里 Soul 把刷新图标
-// (secondItem_upload，正中 0.5W) 放出来压住正中的「聊天」按钮：点聊天没反应。
-// 下面这些方法跑完都重新纠一遍隐藏 + 位置 + 去交互。
-static void (*orig_setSquareUpdateStatus)(id, SEL, id);
-static void hook_setSquareUpdateStatus(id self, SEL _cmd, id x) {
-    if (orig_setSquareUpdateStatus) orig_setSquareUpdateStatus(self, _cmd, x);
-    SSApplyTabBarHiding(self);
-    SSRelayoutTabBar(self);
-}
+// 广场「刷新」态：Soul 走 setSquareTabbarUpdateStatus: → updateTabbarSquareUploadView:，
+// 把刷新图标 secondItem_upload（_setupTabBarLottieItems 里以 widthScale=2.5 创建 → 正中 0.5W，
+// 28×28，UIView 默认吃触摸）setHidden:NO 放出来，正好压住被挪到正中的「聊天」按钮 ⇒ 点聊天没反应。
+// 最小改法：刷新态里把刷新图标挪到广场那格（1/6，最左），并禁掉它自己的触摸，别挡聊天。
 static void (*orig_updateSquareUploadView)(id, SEL, id);
 static void hook_updateSquareUploadView(id self, SEL _cmd, id x) {
     if (orig_updateSquareUploadView) orig_updateSquareUploadView(self, _cmd, x);
-    SSApplyTabBarHiding(self);
-    SSRelayoutTabBar(self);
-}
-static void (*orig_updateLottieTabBarItem)(id, SEL);
-static void hook_updateLottieTabBarItem(id self, SEL _cmd) {
-    if (orig_updateLottieTabBarItem) orig_updateLottieTabBarItem(self, _cmd);
-    SSApplyTabBarHiding(self);
-    SSRelayoutTabBar(self);
-}
-static void (*orig_setupTabBarPublishItem)(id, SEL);
-static void hook_setupTabBarPublishItem(id self, SEL _cmd) {
-    if (orig_setupTabBarPublishItem) orig_setupTabBarPublishItem(self, _cmd);
-    SSApplyTabBarHiding(self);
-    SSRelayoutTabBar(self);
-}
-static void (*orig_tryUpdateReleaseItemShow)(id, SEL);
-static void hook_tryUpdateReleaseItemShow(id self, SEL _cmd) {
-    if (orig_tryUpdateReleaseItemShow) orig_tryUpdateReleaseItemShow(self, _cmd);
+
+    UIView *up = (UIView *)SSCall0(self, @"secondItem_upload");
+    if (up && [up isKindOfClass:[UIView class]]) {
+        CGFloat nx = SSBarWidth(self) * (1.0 / 6.0);
+        CGPoint c = up.center;
+        if (fabs(c.x - nx) > 0.5) { c.x = nx; up.center = c; }
+        up.userInteractionEnabled = NO;   // 不抢触摸
+        SSLog(@"refresh icon -> square slot x=%.1f", nx);
+    }
     SSApplyTabBarHiding(self);
     SSRelayoutTabBar(self);
 }
@@ -630,7 +587,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.17.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.17.1 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d diag=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kDiag);
@@ -645,12 +602,8 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(tabBar, @"playAnimationAppearIndex:disappearIndex:",
                (IMP)&hook_tabBarPlayAnimation, (IMP *)&orig_tabBarPlayAnimation);
 
-        // 广场「刷新 / 上传」态：这些方法会把刷新图标(正中 0.5W)重新放出来，跑完必须再纠正一次
-        SSHook(tabBar, @"setSquareTabbarUpdateStatus:", (IMP)&hook_setSquareUpdateStatus, (IMP *)&orig_setSquareUpdateStatus);
+        // 广场「刷新」态：把刷新图标挪到广场那格并禁触摸，别压住正中的聊天按钮
         SSHook(tabBar, @"updateTabbarSquareUploadView:", (IMP)&hook_updateSquareUploadView, (IMP *)&orig_updateSquareUploadView);
-        SSHook(tabBar, @"updateLottieTabBarItem",        (IMP)&hook_updateLottieTabBarItem,  (IMP *)&orig_updateLottieTabBarItem);
-        SSHook(tabBar, @"_setupTabBarPublishItem",        (IMP)&hook_setupTabBarPublishItem,  (IMP *)&orig_setupTabBarPublishItem);
-        SSHook(tabBar, @"_tryUpdateReleaseItemShow",      (IMP)&hook_tryUpdateReleaseItemShow,(IMP *)&orig_tryUpdateReleaseItemShow);
 
         // 「默认落聊天页」：启动期改写 App 的 tab 选择
         SSHook(SSClass(@"NewTabBarController"), @"selectTabWithType:isUpload:withExtension:",
