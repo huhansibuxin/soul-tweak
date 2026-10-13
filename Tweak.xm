@@ -1,6 +1,6 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.4.1  (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.5.0  (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
 //  功能：
 //   1) 底部栏「星球」      —— 隐藏真正的 UITabBarButton(星球)
@@ -8,29 +8,37 @@
 //   3) 聊天输入栏 AI 灯泡  —— SOInputBar
 //   4) 输入文字自动弹「联想表情」—— SOAssociateEmoji* playShow
 //   5) 未开键盘时那一排功能（下午好啊/礼物/桌球/烛光晚餐/送他惊喜…）
-//                        —— SAKeyboardTopFuncListView（键盘上方功能条，只喂空数据）
+//                        —— SAKeyboardTopFuncListView（★ 只做「视觉淡出」，不动布局）
 //   6) 底部重排：广场(1/6) / 聊天(1/2) / 自己(5/6) 平均分布
 //   7) 默认进入「聊天」页（原来默认是「广场」）
 //
-//  v1.4.1 修正（依据 v1.3.0 / v1.4.0 两版运行日志的差异比对）：
-//   * 【真·根因】"聊天消息被干掉"= `SAKeyboardTopFuncListView.setFuncList:` 喂空数组。
-//     v1.2.0 没有这个 hook ⇒ 没症状；v1.3.0(VC侧block + setFuncList + setHidden) 与
-//     v1.4.0(仅 setFuncList) 都有 ⇒ 两版唯一共有的聊天相关 hook 就是它。
-//     App 在 changeDisplayUIFrameWhenTopFuncListViewChange:tableFrame: 里用
-//     [keyboardTopFuncListView viewHeight] -> setCosTableViewHeightChange:
-//     -> updateDisplayUIFrame:/scrollToBottomWithAnimated: 计算并调整**聊天消息表格**；
-//     数据被喂空后这条链算错，消息被顶出可视区。
-//   * 现在**完全不动数据**：改为 hook `viewHeight` 返回 0 + 布局后自身高度压 0。
-//     那排功能高度归零（不占位），聊天表格按"无功能条"正常布局。
+//  ────────────────────────────────────────────────────────────────────────
+//  v1.5.0 —— 修复「聊天记录被干掉 + 点聊天框卡死 + 冷启动卡顿」
 //
-//  v1.4.0 修正：
-//   * 撤销 SOPrivateChatViewController 侧 topFunc 拦截（那步是误判，真凶见上）。
-//   * 删除全部"从未命中"的冗余 hook：
-//       NewTabBarController: planetItemSingleTapped / presentPublishPage /
-//         tabBarPublishTabDidclicked: / getPublishButtonView / tabBarController:shouldSelectViewController:
-//       SOTabBar: updateUI / updateLottieTabBarItem / setFirstItem_select:(unselect:) / setPublishItem:
-//       （星球/发布靠 layoutSubviews 直接隐藏 UITabBarButton 已足够）
-//   * 删除视图树 dump 相关辅助代码。
+//   反汇编铁证（这条链解释了全部症状）：
+//       changeDisplayUIFrameWhenTopFuncListViewChange:tableFrame:
+//         └ [keyboardTopFuncListView viewHeight]      ← 这排的高度
+//             └ setCosTableViewHeightChange:          ← **聊天消息表格**的高度
+//                 └ [messageDisplayCenter updateDisplayUIFrame:]
+//                     └ scrollToBottomWithAnimated:
+//   ⇒ 聊天消息表格的高度是**直接用这排功能的高度算出来的**。
+//     所以：只要把这排的高度改成 0（v1.4.0 喂空数据 = 内容变空 ⇒ 高度 0；
+//     v1.4.1 直接 return 0 / frame.height=0），聊天表格就会被算崩 ⇒ 消息看不见。
+//     ——「干掉那排」与「保住聊天」在本 App 里是直接冲突的，只能视觉隐藏。
+//
+//   同时 v1.4.1 的 `layoutSubviews` 里改自身 frame 造成了死循环：
+//     约束布局视图 layoutSubviews 中改 frame ⇒ invalidate ⇒ layout ⇒ 又改 frame …
+//     点输入框弹键盘时必触发 ⇒「点聊天框卡死」；启动时同样 ⇒「冷启动卡很久」。
+//
+//   v1.5.0 做法：
+//     * 彻底删除 viewHeight hook 与 frame 改动（根除卡死）。
+//     * 那排功能：**完全不碰数据 / 不碰 frame / 不碰 hidden**，
+//       只在它 layoutSubviews 之后把它里面的 cell 设 alpha=0 + 关掉交互。
+//       ⇒ 高度/布局与原生完全一致（聊天表格不受影响），只是内容看不见、点不到。
+//     * 新增一次性只读布局 dump，用于确认聊天表格与那排的真实耦合关系。
+//
+//   说明：因为高度被聊天表格复用，本版**不再把那排的高度压成 0**（那样必崩聊天）。
+//   视觉上那排内容已不可见，但仍保留原生高度（一段空白带）。
 // ============================================================================
 
 #import <Foundation/Foundation.h>
@@ -46,7 +54,7 @@ static BOOL kHidePlanet     = YES;
 static BOOL kHidePublish    = YES;
 static BOOL kHideAIGCBtn    = YES;
 static BOOL kHideEmojiAssoc = YES;
-static BOOL kHideTopFunc    = YES;   // 未开键盘时那一排功能
+static BOOL kHideTopFunc    = YES;   // 未开键盘时那一排功能（仅视觉隐藏）
 static BOOL kRelayoutTabBar = YES;   // 广场/聊天/自己 平均分布
 static BOOL kDefaultToChat  = YES;   // 默认进入「聊天」
 static BOOL kVerboseLog     = YES;
@@ -226,7 +234,6 @@ static void hook_tabBarLayoutSubviews(id self, SEL _cmd) {
 static void SSForceDefaultTab(id ctrl) {
     static int attempts = 0;
     if (!kDefaultToChat || attempts >= 3) return;
-    attempts++;
     if (![ctrl isKindOfClass:[UITabBarController class]]) return;
     UITabBarController *tc = (UITabBarController *)ctrl;
     NSArray *items = tc.tabBar.items;
@@ -237,7 +244,7 @@ static void SSForceDefaultTab(id ctrl) {
         [titles appendFormat:@"[%ld]%@ ", (long)i, it.title ?: @"(nil)"];
         if (it.title && [it.title containsString:@"聊天"]) idx = i;
     }
-    SSLog(@"tab items: %@ (selected=%ld)", titles, (long)tc.selectedIndex);
+    if (attempts == 1) SSLog(@"tab items: %@ (selected=%ld)", titles, (long)tc.selectedIndex);
     if (idx == NSNotFound) {
         NSArray *vcs = tc.viewControllers;
         for (NSInteger i = 0; i < (NSInteger)vcs.count; i++) {
@@ -249,6 +256,44 @@ static void SSForceDefaultTab(id ctrl) {
         SSLog(@"force default tab -> %ld", (long)idx);
         tc.selectedIndex = idx;
     }
+    attempts++;
+}
+
+// ---- 一次性只读布局 dump（诊断用，跑完即可删） ----
+static void SSDumpView(UIView *v, int depth, NSMutableString *out, int *count) {
+    if (depth > 8 || *count > 140) return;
+    NSString *cn = NSStringFromClass([v class]);
+    BOOL interesting = [cn containsString:@"TopFunc"] ||
+                       [cn containsString:@"InputBar"] ||
+                       [cn containsString:@"TableView"] ||
+                       [cn containsString:@"CollectionView"] ||
+                       [v isKindOfClass:[UIScrollView class]];
+    if (interesting) {
+        (*count)++;
+        NSMutableString *extra = [NSMutableString string];
+        if ([v isKindOfClass:[UIScrollView class]]) {
+            UIScrollView *sv = (UIScrollView *)v;
+            [extra appendFormat:@" content=%@ offset=%@",
+                NSStringFromCGSize(sv.contentSize), NSStringFromCGPoint(sv.contentOffset)];
+        }
+        [out appendFormat:@"%@ frame=%@ hidden=%d alpha=%.2f%@\n",
+            cn, NSStringFromCGRect(v.frame), v.hidden, v.alpha, extra];
+    }
+    for (UIView *sv in v.subviews) SSDumpView(sv, depth + 1, out, count);
+}
+
+static void SSRunLayoutDump(void) {
+    UIWindow *w = nil;
+    for (UIWindow *win in [UIApplication sharedApplication].windows) {
+        if (win.isKeyWindow) { w = win; break; }
+    }
+    if (!w) w = [UIApplication sharedApplication].windows.firstObject;
+    if (!w) { SSLog(@"layout dump: no window"); return; }
+    NSMutableString *out = [NSMutableString stringWithString:@"\n==== layout dump ===="];
+    int count = 0;
+    SSDumpView(w, 0, out, &count);
+    [out appendString:@"\n==== dump end ===="];
+    SSLog(@"%@", out);
 }
 
 static void (*orig_tabCtrlViewDidAppear)(id, SEL, BOOL);
@@ -258,6 +303,14 @@ static void hook_tabCtrlViewDidAppear(id self, SEL _cmd, BOOL animated) {
     __block id c = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ SSForceDefaultTab(c); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ SSForceDefaultTab(c); });
+
+    static BOOL dumped = NO;
+    if (!dumped) {
+        dumped = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            SSRunLayoutDump();
+        });
+    }
 }
 
 #pragma mark - SOInputBar hooks（AI 灯泡）
@@ -289,41 +342,28 @@ static void hook_gcKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc)
 static void (*orig_vrKb_request)(id, SEL, id);
 static void hook_vrKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc) return; orig_vrKb_request(self, _cmd, text); }
 
-#pragma mark - 快捷功能条 hooks（★ 未开键盘时那一排功能：零逻辑侵入 + 高度归零）
+#pragma mark - 快捷功能条 hooks（★ 未开键盘时那一排功能：只做视觉淡出）
 
-// 递归隐藏功能条里的 cell（兜底）
-static void SSHideTopFuncCells(UIView *v) {
+// 只把 cell 变透明 + 关交互；**不改数据、不改 frame、不改 hidden** ——
+// 保证这排的高度与原生完全一致（聊天消息表格靠它的高度算，动高度必崩聊天）。
+static void SSFadeTopFuncCells(UIView *v) {
     for (UIView *sv in v.subviews) {
-        if ([NSStringFromClass([sv class]) containsString:@"TopFuncListCell"]) {
-            sv.hidden = YES;
-            sv.alpha  = 0.0;
+        NSString *cn = NSStringFromClass([sv class]);
+        if ([cn containsString:@"TopFuncListCell"] || [cn containsString:@"TopFuncItem"]) {
+            sv.alpha = 0.0;
+            sv.userInteractionEnabled = NO;
         }
-        SSHideTopFuncCells(sv);
+        SSFadeTopFuncCells(sv);
     }
 }
 
-// ★ 高度归零：App 在 changeDisplayUIFrameWhenTopFuncListViewChange:tableFrame: 里
-//   用 [keyboardTopFuncListView viewHeight] 去算**聊天消息表格**的高度，
-//   返回 0 ⇒ 那排不占位，且聊天表格按"无功能条"正常布局（v1.4.0 喂空数据就是这个环节出的错）。
-static CGFloat (*orig_topFunc_viewHeight)(id, SEL);
-static CGFloat hook_topFunc_viewHeight(id self, SEL _cmd) {
-    if (kHideTopFunc) {
-        static BOOL once = NO;
-        if (!once) { once = YES; SSLog(@"topFunc viewHeight -> 0 (高度归零)"); }
-        return 0.0;
-    }
-    return orig_topFunc_viewHeight(self, _cmd);
-}
-
-// 布局后：隐藏 cell + 自身高度压 0（防 AutoLayout 约束把高度顶回来）
 static void (*orig_topFuncList_layoutSubviews)(id, SEL);
 static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
     orig_topFuncList_layoutSubviews(self, _cmd);
     if (!kHideTopFunc) return;
-    SSHideTopFuncCells((UIView *)self);
-    UIView *v = (UIView *)self;
-    CGRect f = v.frame;
-    if (f.size.height > 0.5) { f.size.height = 0.0; v.frame = f; }
+    SSFadeTopFuncCells((UIView *)self);
+    static BOOL once = NO;
+    if (!once) { once = YES; SSLog(@"topFunc visual fade applied (布局/高度未改动)"); }
 }
 
 #pragma mark - 装载
@@ -342,7 +382,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
 
 %ctor {
     @autoreleasepool {
-        SSLog(@"=== SoulSlim v1.4.1 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.5.0 loaded (pid=%d) ===", getpid());
 
         // ---- 底部栏（唯一入口：layoutSubviews 每次布局后重压）----
         Class tabBar = SSClass(@"SOTabBar");
@@ -372,9 +412,8 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(SSClass(@"SOGCChatKeyBoardView"),    @"requestEmojiAssociateWithText:", (IMP)&hook_gcKb_request, (IMP *)&orig_gcKb_request);
         SSHook(SSClass(@"SOVoiceRoomKeyboardView"), @"requestEmojiAssociateWithText:", (IMP)&hook_vrKb_request, (IMP *)&orig_vrKb_request);
 
-        // ---- 未开键盘时那一排功能（零逻辑侵入 + 高度归零）----
+        // ---- 未开键盘时那一排功能（★ 只视觉淡出，绝不改高度/数据/布局）----
         Class topFuncView = SSClass(@"SAKeyboardTopFuncListView");
-        SSHook(topFuncView, @"viewHeight",     (IMP)&hook_topFunc_viewHeight,         (IMP *)&orig_topFunc_viewHeight);
         SSHook(topFuncView, @"layoutSubviews", (IMP)&hook_topFuncList_layoutSubviews, (IMP *)&orig_topFuncList_layoutSubviews);
     }
 }
