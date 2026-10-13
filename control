@@ -1,8 +1,8 @@
 Package: com.huhansibuxin.soulslim
 Name: SoulSlim
-Version: 1.18.0
+Version: 1.19.0
 Architecture: iphoneos-arm64
-Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、收掉未开键盘那一排快捷功能、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.18.0 修正「广场滑到刷新态即闪退」的真因：v1.17.x hook -[SOTabBar updateTabbarSquareUploadView:] 时把第 3 个参数（真实类型 BOOL）误写成 id，ARC 对 id 入参做 objc_retain、而传入的是 BOOL 值 1，导致 objc_retain(0x1) 段错误（.ips 实锤：objc_retain ← objc_storeStrong ← hook_updateSquareUploadView）。现用正确 BOOL 签名保留该 hook：把刷新图标挪到广场那格(1/6 最左)并禁其触摸；并加 SOTabBar 的 hitTest:withEvent: 兜底（class_addMethod 只加到它自己、不污染 UIView），触摸被装饰子视图吃掉但落点在可见 tab 按钮框内时改判给按钮，刷新图标/任何浮层都抢不走触摸。另把快捷功能条 SAKeyboardTopFuncListView 的 height 约束 constant 置 0 并关其触摸（此前只淡出 cell 留空白条），保证聊天输入框点得动。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，topfunc=0 关闭快捷条处理。单 dylib，TrollFools 注入。
+Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、收掉未开键盘那一排快捷功能、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.19.0 撤掉 v1.18 的 hitTest 穿透（实测会误伤：私聊页点聊天栏中间会跳回聊天列表、点右侧某处会触发「自己」），改用只碰属性的真修法 —— 把 SOTabBar 里所有「非 tab 按钮」的直系子视图（Lottie 图标/发布图/背景图等装饰，点击本就由原生 UITabBarButton 处理）一律 userInteractionEnabled=NO，触摸自然落到按钮上，不依赖 z-order、不改 frame、绝不误伤 tab bar 之外的视图；三个可见按钮保持可交互。刷新态只做 setCenter + 关交互，不再调用任何会触发 layout 的重排（避免 v1.17.1 的死循环）。广场图标改为按「图标原始槽位」而非 outlet 名字决定移动/隐藏（不同 AB 分支同名 outlet 槽位不同），并在 _setupTabBarLottieItems 之后记录原始槽位；另加一次性层级 dump（cfg diag）便于定位图标去向。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，relayout=0 关闭底部重排。单 dylib，TrollFools 注入。
 Maintainer: huhansibuxin
 Author: huhansibuxin
 Section: Tweaks

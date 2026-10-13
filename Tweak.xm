@@ -1,6 +1,19 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.18.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.19.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.19.0：删掉 hitTest 穿透（会误伤）→ 改「装饰去交互」真修点击 + 广场图标按槽位恢复 ──
+//   老板实测 v1.18 的 hitTest:withEvent: 兜底方向错了：它把「落点在某 tab 按钮框内」的触摸
+//   一律改判给该按钮，结果①私聊页点聊天栏中间会跳回聊天列表；②点右侧某处会触发「自己」。
+//   设备日志实锤：`hitTest guard: decoration intercepted, redirect to tab button 4/3`。
+//   ⇒ 本版**彻底删除 hitTest**，改用只碰属性、不碰 frame、不 hook 业务方法的真修法：
+//     · SOTabBar 是 UITabBar 子类，点击由原生 UITabBarButton 处理；其余直系子视图
+//       （Lottie 图标 / 发布图 / 背景图）都是装饰（无一实现手势，addTouchActionType 只打点），
+//       把它们一律 userInteractionEnabled=NO ⇒ 触摸自然落到按钮，且绝不误伤 tab bar 之外的视图。
+//     · 三个可见按钮（广场/聊天/自己）保持 userInteractionEnabled=YES。
+//   刷新态：不再调用任何会触发 layout 的重排（v1.17.1 的死循环教训），只「setCenter + 关交互」。
+//   广场图标：按「图标原始槽位」而非 outlet 名字决定移动/隐藏（不同 AB 分支同名 outlet 槽位不同）；
+//     并在 _setupTabBarLottieItems 之后记录原始槽位。另加一次性层级 dump（diag）便于定位图标去向。
 //
 //  ── v1.18.0：修正闪退真因（id vs BOOL 签名）+ hitTest 兜底 + 快捷条高度归零 ──
 //   闪退真因（.ips 实锤，不再是猜测）：
@@ -225,7 +238,7 @@ static void SSApplyTabBarHiding(id bar) {
         CGFloat barCenterX = barV.bounds.size.width / 2.0;
         for (UIView *sv in btns) {
             NSString *lab = SSButtonLabelText(sv);
-            if (kHidePlanet && lab && ([lab isEqualToString:@"星球"] || [lab isEqualToString:@"刷新"])) {
+            if (kHidePlanet && lab && [lab isEqualToString:@"星球"]) {
                 SSHideView(sv); continue;
             }
             if (kHidePublish && (lab == nil || lab.length == 0) &&
@@ -235,51 +248,137 @@ static void SSApplyTabBarHiding(id bar) {
         }
     }
 
-    if (kHidePlanet) {
-        SSHideView(SSCall0(bar, @"firstItem_select"));
-        SSHideView(SSCall0(bar, @"firstItem_unselect"));
-    }
+    // ⚠️ 这里**只**藏「发布」自己的两张图（publishItem / publishImgView，正中凸起按钮）。
+    // 切勿再按名字藏 firstItem_*/secondItem_* 这些 Lottie 图标 —— Soul 有 AB 分支，
+    // 同名 outlet 在别的分支里可能是「广场」图标，盲藏会把广场图标干掉（老板实测：只剩文字）。
+    // 图标（哪个藏、哪个挪）一律由 SSRelayoutTabBarIcons 按「原始槽位」决定。
     if (kHidePublish) {
         SSHideView(SSCall0(bar, @"publishItem"));
         SSHideView(SSCall0(bar, @"publishImgView"));
-        // 发布那一格自己的 Lottie（secondItem，槽2 = 正中）——必须一起藏，
-        // 否则它占着 0.5W 吃触摸，导致「聊天按钮挪到正中却点不动」。
-        SSHideView(SSCall0(bar, @"secondItem_select"));
-        SSHideView(SSCall0(bar, @"secondItem_unselect"));
     }
 }
 
 #pragma mark - 底部栏：重排（广场1/6 · 聊天1/2 · 自己5/6）
 
-// 可见图标（SOTabBar 自己的绝对定位子视图）也要跟着按钮挪，否则图标与文字/点击区错位：
-//   partyItem_*       = 广场（原槽1 = 0.3W）
-//   fourthItem_*      = 聊天（原槽3 = 0.7W）
-//   userItem          = 自己（头像容器 30×30，原 0.9W）
-//   secondItem_upload = 广场「刷新」态图标（Soul 自己放在槽2 = 0.5W）
-// 只改 center.x，保留各自 center.y（Lottie 是 19，头像也是 19）。
+// 关键：**按「图标原始槽位」决定去向，而不是按 outlet 名字** —— Soul 有 AB 分支，
+// 不同分支同名 outlet 落不同槽位（例：secondItem 在 A 分支 = 槽2「发布」，B 分支 = 槽1「广场」）。
+// 槽位才是语义：槽1=广场、槽3=聊天、槽4=自己、槽0=星球、槽2=发布。
+// 槽位在 _setupTabBarLottieItems 之后、图标仍处于原始位置时记录。
+static NSMutableDictionary<NSString *, NSNumber *> *gOutletSlot = nil;   // outlet 名 -> 槽位(0..4)
+
+static const char *kIconOutlets[] = {
+    "firstItem_select",  "firstItem_unselect",
+    "partyItem_select",  "partyItem_unselect",
+    "secondItem_select", "secondItem_unselect", "secondItem_upload",
+    "fourthItem_select", "fourthItem_unselect",
+};
+static const int kIconOutletCount = 9;
+
+// _createLottie...:widthScale: 里 center.x = widthScale * 屏宽/5 - 1，widthScale = 槽位 + 0.5。
+static int SSSlotOfCenterX(CGFloat cx, CGFloat unit) {
+    if (unit <= 1.0) return -1;
+    int slot = (int)floor((cx + 1.0) / unit);
+    if (slot < 0) slot = 0;
+    if (slot > 4) slot = 4;
+    return slot;
+}
+
+static void SSRecordIconSlots(id bar) {
+    if (!bar || ![bar isKindOfClass:[UIView class]]) return;
+    CGFloat unit = SSBarWidth(bar) / 5.0;
+    if (unit <= 1.0) return;
+    if (!gOutletSlot) gOutletSlot = [NSMutableDictionary dictionary];
+    for (int i = 0; i < kIconOutletCount; i++) {
+        NSString *nm = @(kIconOutlets[i]);
+        UIView *v = (UIView *)SSCall0(bar, nm);
+        if (!v || ![v isKindOfClass:[UIView class]]) continue;
+        CGFloat cx = v.center.x;
+        if (cx < 1.0) continue;                        // 尚未定位
+        // ⚠️ 只记一次：我们挪过图标后，它的 center 已不是原始槽位；若被重复记录会把
+        //    「已挪到 1/6 的广场图标」误判成 slot0 从而被隐藏。AB 分支在单次进程内不变，
+        //    所以第一次记录的原始槽位就是权威值。
+        if (gOutletSlot[nm]) continue;
+        int slot = SSSlotOfCenterX(cx, unit);
+        gOutletSlot[nm] = @(slot);
+        SSLog(@"icon slot: %@ -> slot%d (cx=%.1f)", nm, slot, cx);
+    }
+}
+
 static void SSMoveIconCenterX(id v, CGFloat cx) {
     if (!v || ![v isKindOfClass:[UIView class]]) return;
     CGPoint c = ((UIView *)v).center;
     if (fabs(c.x - cx) > 0.5) { c.x = cx; ((UIView *)v).center = c; }
 }
 
+// 按记录到的槽位摆放：槽1→1/6、槽3→1/2、槽4→5/6；槽0/槽2（星球/发布）隐藏。
+// 特例：secondItem_upload = 广场「刷新」图标（由 updateTabbarSquareUploadView: 放出），
+//   永远挪到广场那格（1/6）且不隐藏 —— 让它显示在最左、不再压住正中的「聊天」。
 static void SSRelayoutTabBarIcons(id bar) {
     if (!bar || ![bar isKindOfClass:[UIView class]]) return;
     CGFloat W = SSBarWidth(bar);
-    CGFloat xP = W * (1.0 / 6.0);
-    CGFloat xC = W * 0.5;
-    CGFloat xM = W * (5.0 / 6.0);
 
-    SSMoveIconCenterX(SSCall0(bar, @"partyItem_select"),   xP);
-    SSMoveIconCenterX(SSCall0(bar, @"partyItem_unselect"), xP);
+    SSMoveIconCenterX(SSCall0(bar, @"secondItem_upload"), W * (1.0 / 6.0));
 
-    SSMoveIconCenterX(SSCall0(bar, @"fourthItem_select"),   xC);
-    SSMoveIconCenterX(SSCall0(bar, @"fourthItem_unselect"), xC);
+    for (int i = 0; i < kIconOutletCount; i++) {
+        NSString *nm = @(kIconOutlets[i]);
+        if ([nm isEqualToString:@"secondItem_upload"]) continue;   // 上面已处理
+        UIView *v = (UIView *)SSCall0(bar, nm);
+        if (!v || ![v isKindOfClass:[UIView class]]) continue;
+        NSNumber *sn = gOutletSlot ? gOutletSlot[nm] : nil;
+        if (!sn) continue;                             // 槽位未知 → 一律不动，避免误伤
+        switch (sn.intValue) {
+            case 1: SSMoveIconCenterX(v, W * (1.0 / 6.0)); break;
+            case 3: SSMoveIconCenterX(v, W * 0.5);         break;
+            case 4: SSMoveIconCenterX(v, W * (5.0 / 6.0)); break;
+            default:   // slot0 星球 / slot2 发布 → 藏
+                if (!v.hidden) v.hidden = YES;
+                if (v.alpha != 0.0) v.alpha = 0.0;
+                v.userInteractionEnabled = NO;
+                break;
+        }
+    }
+}
 
-    SSMoveIconCenterX(SSCall0(bar, @"userItem"), xM);
+// 真修点击：SOTabBar 是 UITabBar 子类，点击由原生 UITabBarButton 处理；其余直系子视图
+// （Lottie 图标 / 发布图 / 背景图）都是装饰，本就不需要响应触摸 —— 统一关掉它们的交互，
+// 触摸就自然落到按钮上。不依赖 z-order、不改 frame，也绝不误伤 tab bar 之外的视图。
+static void SSNeutralizeDecor(id bar) {
+    if (!bar || ![bar isKindOfClass:[UIView class]]) return;
+    UIView *barV = (UIView *)bar;
+    NSArray<UIView *> *btns = SSOrderedTabBarButtons(barV);
+    if (btns.count < 3) return;                 // 按钮还没建好 → 先不动，避免误伤
+    for (UIView *sv in barV.subviews) {
+        if (SSIsTabBarButton(sv)) continue;
+        if (sv.userInteractionEnabled) sv.userInteractionEnabled = NO;
+    }
+    for (UIView *b in btns) {
+        if (!b.hidden && b.alpha > 0.01 && !b.userInteractionEnabled) b.userInteractionEnabled = YES;
+    }
+}
 
-    // 广场那块「刷新」态图标，跟着广场走
-    SSMoveIconCenterX(SSCall0(bar, @"secondItem_upload"), xP);
+// 一次性层级 dump（diag）：把 tab bar 全部子视图 + 各 outlet 的 frame/hidden 打进日志。
+static void SSDumpTabBar(id bar, const char *tag) {
+    if (!bar || ![bar isKindOfClass:[UIView class]]) return;
+    UIView *barV = (UIView *)bar;
+    SSLog(@"dump[%s]: bounds=%@ subviews=%lu", tag,
+          NSStringFromCGRect(barV.bounds), (unsigned long)barV.subviews.count);
+    int i = 0;
+    for (UIView *sv in barV.subviews) {
+        SSLog(@"dump[%s] sv[%d] %@ f=%@ hid=%d a=%.2f ui=%d", tag, i++,
+              NSStringFromClass([sv class]), NSStringFromCGRect(sv.frame),
+              (int)sv.hidden, sv.alpha, (int)sv.userInteractionEnabled);
+    }
+    for (int k = 0; k < kIconOutletCount; k++) {
+        NSString *nm = @(kIconOutlets[k]);
+        UIView *v = (UIView *)SSCall0(bar, nm);
+        if (!v || ![v isKindOfClass:[UIView class]]) {
+            SSLog(@"dump[%s] outlet %@ = (nil)", tag, nm);
+            continue;
+        }
+        SSLog(@"dump[%s] outlet %@ = %@ f=%@ hid=%d a=%.2f ui=%d slot=%@", tag, nm,
+              NSStringFromClass([v class]), NSStringFromCGRect(v.frame),
+              (int)v.hidden, v.alpha, (int)v.userInteractionEnabled, gOutletSlot[nm]);
+    }
 }
 
 static void SSRelayoutTabBar(id bar) {
@@ -330,6 +429,9 @@ static void SSRelayoutTabBar(id bar) {
 
     // 图标/头像跟按钮一起走（关键：否则图标留在 5 等分位，中间 0.5W 点不动）
     SSRelayoutTabBarIcons(barV);
+
+    // 兜底：装饰视图一律不吃触摸，保证任何浮层都抢不走按钮的点击。
+    SSNeutralizeDecor(barV);
 }
 
 #pragma mark - SOTabBar hooks
@@ -339,8 +441,17 @@ static BOOL gInTabBarLayout = NO;
 static void (*orig_setupTabBarLottieItems)(id, SEL);
 static void hook_setupTabBarLottieItems(id self, SEL _cmd) {
     orig_setupTabBarLottieItems(self, _cmd);
+    SSRecordIconSlots(self);          // 位置仍是原始值 → 先记录槽位
     SSApplyTabBarHiding(self);
     SSRelayoutTabBar(self);
+
+    static BOOL dumped = NO;
+    if (kDiag && !dumped) {
+        dumped = YES;
+        __weak id wb = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ SSDumpTabBar(wb, "after-setup"); });
+    }
 }
 
 static void (*orig_tabBarLayoutSubviews)(id, SEL);
@@ -348,6 +459,9 @@ static void hook_tabBarLayoutSubviews(id self, SEL _cmd) {
     orig_tabBarLayoutSubviews(self, _cmd);
     if (gInTabBarLayout) return;
     gInTabBarLayout = YES;
+    // 兜底：万一 _setupTabBarLottieItems 的 hook 没被触发，这里补记一次槽位
+    // （此时我们还没动过图标，位置仍为原始值 → 记录正确）。仅在从未记录过时执行。
+    if (!gOutletSlot) SSRecordIconSlots(self);
     SSApplyTabBarHiding(self);
     SSRelayoutTabBar(self);
     gInTabBarLayout = NO;
@@ -382,86 +496,33 @@ static void hook_tabBarPlayAnimation(id self, SEL _cmd, NSInteger appear, NSInte
     SSRelayoutTabBar(self);
 }
 
-// 广场「刷新」态入口：把刷新图标 secondItem_upload 挪到广场那格（1/6，最左）并禁它的触摸，
-// 别让它留在正中 0.5W 挡住「聊天」按钮。
+// 广场「刷新」态入口：Soul 走 -[SOTabBar setSquareTabbarUpdateStatus:] →
+// -[SOTabBar updateTabbarSquareUploadView:] 放出刷新图标 secondItem_upload（原槽2 = 正中 0.5W）。
+// 处理：把它挪到广场那格（1/6，最左）+ 关交互 + 装饰去交互。
+// ⚠️ 只做属性/setCenter，**绝不调用 SSRelayoutTabBar**（它会改按钮 frame → 触发 layout →
+//    Soul 再回调本方法 → 死循环，v1.17.1 就这么被 watchdog 杀掉）。
 //
 // ⚠️⚠️ 铁律（v1.17.x 三连崩的真因，已由 .ips 实锤）：
 //   本方法真实签名是 - (void)updateTabbarSquareUploadView:(BOOL)x  ← 第 3 参是 BOOL！
-//   v1.17.x 把它误声明成 (id)，ARC 会对 `id` 入参执行 objc_retain，
-//   而调用方传进来的其实是 BOOL 值 1 ⇒ objc_retain(0x1) ⇒ EXC_BAD_ACCESS 立即段错误
-//   （崩溃栈：objc_retain ← objc_storeStrong ← hook_updateSquareUploadView）。
+//   v1.17.x 误声明成 (id)，ARC 会对 `id` 入参执行 objc_retain，而调用方传的是 BOOL 值 1
+//   ⇒ objc_retain(0x1) ⇒ EXC_BAD_ACCESS 立即段错误。
 //   私有方法第 3 参是标量(BOOL/NSInteger)时，**绝不能写成 id**，否则必崩。
-//   位置只挪一次（gSquareIconMoved 守卫），避免任何 layout 交互；图标后续若被重建，
-//   由 SSRelayoutTabBarIcons（挂在 layout 路径上）再纠正。
-static BOOL gSquareIconMoved = NO;
+static int gSquareDumps = 0;
 static void (*orig_updateSquareUploadView)(id, SEL, BOOL);
 static void hook_updateSquareUploadView(id self, SEL _cmd, BOOL x) {
     if (orig_updateSquareUploadView) orig_updateSquareUploadView(self, _cmd, x);
-    if (!kRelayoutTabBar || gSquareIconMoved) return;
-    gSquareIconMoved = YES;
+    if (!kRelayoutTabBar) return;
+
     UIView *up = (UIView *)SSCall0(self, @"secondItem_upload");
     if (up && [up isKindOfClass:[UIView class]]) {
         CGFloat nx = SSBarWidth(self) / 6.0;
         CGPoint c = up.center;
-        if (fabs(c.x - nx) > 0.5) { c.x = nx; up.center = c; }
+        if (fabs(c.x - nx) > 0.5) { c.x = nx; up.center = c; }   // 只改 center，不触发 layout
         up.userInteractionEnabled = NO;
-        SSLog(@"refresh icon -> square slot x=%.1f (correct BOOL signature)", nx);
     }
-}
+    SSNeutralizeDecor(self);
 
-#pragma mark - 底部栏：命中判定兜底（根治「刷新态/任何浮层挡住按钮点不动」）
-
-// 刷新态时 Soul 在正中 0.5W 放出刷新图标（Lottie，吃触摸）压住被挪到正中的「聊天」按钮；
-// 而这条路径**不触发 layout**（-updateTabbarSquareUploadView: 只 setHidden: + play，不 layout），
-// 所以靠 layoutSubviews 挪图标救不了。改用最稳的办法：给 SOTabBar 加 hitTest 兜底 ——
-// 触摸若被「非按钮」的装饰子视图命中，但落点其实落在某个可见 tab 按钮框内，就改判给该按钮。
-// 不改任何 frame、不 hook 任何业务方法、不依赖 layout 时序 ⇒ 天然不会循环 / 闪退。
-static IMP gOrigTabBarHitTest = NULL;
-static BOOL gHitTestGuardLogged = NO;
-
-static UIView *hook_tabBarHitTest(id self, SEL _cmd, CGPoint point, UIEvent *event) {
-    UIView *r = nil;
-    if (gOrigTabBarHitTest)
-        r = ((UIView *(*)(id, SEL, CGPoint, UIEvent *))gOrigTabBarHitTest)(self, _cmd, point, event);
-
-    if (!kRelayoutTabBar || ![self isKindOfClass:[UIView class]]) return r;
-    if (r && SSIsTabBarButton((UIView *)r)) return r;      // 已经命中的就是按钮 → 放行
-
-    NSArray<UIView *> *btns = SSOrderedTabBarButtons((UIView *)self);
-    if (btns.count >= 5) {
-        NSInteger ids[3] = { 1, 3, 4 };                    // 广场 / 聊天 / 自己
-        for (int i = 0; i < 3; i++) {
-            UIView *b = btns[ids[i]];
-            if (!b || b.hidden || !b.userInteractionEnabled) continue;
-            if (CGRectContainsPoint(b.frame, point)) {     // 落在按钮框内 → 改判给按钮
-                if (!gHitTestGuardLogged) {
-                    gHitTestGuardLogged = YES;
-                    SSLog(@"hitTest guard: decoration intercepted, redirect to tab button %ld", (long)ids[i]);
-                }
-                return b;
-            }
-        }
-    }
-    return r;
-}
-
-static void SSInstallTabBarHitTest(void) {
-    Class c = objc_getClass("SOTabBar");
-    if (!c) return;
-    SEL s = @selector(hitTest:withEvent:);
-    Method m = class_getInstanceMethod(c, s);              // 可能继承自 UIView
-    if (!m) { SSLog(@"hitTest guard: method not found"); return; }
-    const char *types = method_getTypeEncoding(m);
-    IMP superImp = method_getImplementation(m);
-    // 关键：用 class_addMethod 把方法**只加到 SOTabBar 自己身上**（绝不动 UIView），
-    // 这样即便 SOTabBar 原本没有实现 hitTest，也不会污染其它视图。
-    if (class_addMethod(c, s, (IMP)&hook_tabBarHitTest, types)) {
-        gOrigTabBarHitTest = superImp;                     // 原实现 = 父类(UIView)的 hitTest
-        SSLog(@"hitTest guard: installed on SOTabBar (orig=super)");
-    } else {
-        gOrigTabBarHitTest = method_setImplementation(m, (IMP)&hook_tabBarHitTest);
-        SSLog(@"hitTest guard: replaced SOTabBar's own hitTest");
-    }
+    if (kDiag && gSquareDumps < 2) { gSquareDumps++; SSDumpTabBar(self, "refresh"); }
 }
 
 #pragma mark - 「默认落聊天页」：启动期改写 App 的 tab 选择
@@ -676,7 +737,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.18.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.19.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d diag=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kDiag);
@@ -691,12 +752,9 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(tabBar, @"playAnimationAppearIndex:disappearIndex:",
                (IMP)&hook_tabBarPlayAnimation, (IMP *)&orig_tabBarPlayAnimation);
 
-        // 广场「刷新」态入口：把刷新图标挪到广场那格 + 禁其触摸（⚠️第3参必须是 BOOL，见上）
+        // 广场「刷新」态入口：把刷新图标挪到广场那格 + 关交互（⚠️第3参必须是 BOOL，见上）
         SSHook(tabBar, @"updateTabbarSquareUploadView:",
                (IMP)&hook_updateSquareUploadView, (IMP *)&orig_updateSquareUploadView);
-
-        // 命中判定兜底：根治「刷新态/任何浮层挡住后被挪到正中的按钮点不动」
-        SSInstallTabBarHitTest();
 
         // 「默认落聊天页」：启动期改写 App 的 tab 选择
         SSHook(SSClass(@"NewTabBarController"), @"selectTabWithType:isUpload:withExtension:",
