@@ -1,8 +1,8 @@
 Package: com.huhansibuxin.soulslim
 Name: SoulSlim
-Version: 1.1.0
+Version: 1.2.0
 Architecture: iphoneos-arm64
-Description: SOUL 精简：移除底部「星球」「发布瞬间」（隐藏视图+拦截点击回调），移除聊天输入栏 AI 灯泡，并关闭聊天输入时自动弹出的联想表情。单 dylib，TrollFools 注入。
+Description: SOUL 精简：移除底部「星球」「发布瞬间」（隐藏视图+拦截系统 tab 选择），移除聊天栏 AI 灯泡，关闭输入时自动弹出的联想表情与未开键盘时的快捷回复气泡，并重排为「广场/聊天/自己」平均分布。单 dylib，TrollFools 注入。
 Maintainer: huhansibuxin
 Author: huhansibuxin
 Section: Tweaks
