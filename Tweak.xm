@@ -1,6 +1,25 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.20.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.21.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.21.0：修「自己 文字/头像错位（userItem 从未记到槽位）+ 刷新态聊天点不动」──
+//   日志实锤（bar 宽 430，5 等分 unit=86）：
+//     · userItem（自己头像容器 30×30）在 `icon slot:` 系列日志里**从未出现** ⇒ slot=(null) ⇒
+//       SSRelayoutTabBarIcons 对未记录者一律 continue，头像永远留在原始 0.9W=387.5，
+//       而「自己」按钮已在 5/6=358.33 ⇒ 文字/头像错位。
+//       真因：userItem 由 _setupTabBarUserItem 创建，**晚于 _setupTabBarLottieItems**；
+//       而槽位只在 _setupTabBarLottieItems 里记一次（字典非空后 layoutSubviews 也不再补记）
+//       ⇒ userItem 永远漏记。
+//       修法：① SSRecordIconSlots 改为「逐步补记」——对**尚未记录**的 outlet，仅当位置仍接近
+//              该槽位原始中心时才记录（避免把已被挪动的图标记错）；layoutSubviews 每次都调它。
+//             ② 另对 userItem 加语义兜底：名字唯一 = 自己头像容器，固定 slot4。
+//     · 刷新态「聊天点不动 / 文字不见」：dump[refresh] 显示**那一刻**按钮位置
+//       (71.7 / 215 / 358.3) 与文字(广场/聊天/自己) 全都正常 ⇒ **坏发生在刷新态之后**
+//       （Soul 在刷新态后续还会继续改底栏）。本轮动作：
+//         ① 刷新态后 0.5s / 1.4s **异步**再重排一次，把 Soul 后续改动纠回来
+//            （异步脱离当前 layout 时序 + 重排内部「位置已对则不改」的收敛判断 ⇒ 不会死循环）；
+//         ② dump 增加 bar.superview 子树 —— 此前只 dump SOTabBar 自己，
+//            看不到「tab bar 之外」是否有浮层盖住底栏（这很可能才是点不动的真凶）。
 //
 //  ── v1.20.0：修两个「改了多次都没对」的底栏硬伤（均由 v1.19 设备日志实锤）──
 //   日志数据（bar 宽 430，5 等分每格 86）：
@@ -310,11 +329,15 @@ static void SSRecordIconSlots(id bar) {
         if (!v || ![v isKindOfClass:[UIView class]]) continue;
         CGFloat cx = v.center.x;
         if (cx < 1.0) continue;                        // 尚未定位
-        // ⚠️ 只记一次：我们挪过图标后，它的 center 已不是原始槽位；若被重复记录会把
-        //    「已挪到 1/6 的广场图标」误判成 slot0 从而被隐藏。AB 分支在单次进程内不变，
-        //    所以第一次记录的原始槽位就是权威值。
-        if (gOutletSlot[nm]) continue;
+        if (gOutletSlot[nm]) continue;                 // 已记录 → 跳过
+        // ⚠️ 只记原始槽位：图标一旦被我们挪过，它的 center 就不再是原始位置，重复记录会
+        //    把「已挪到 1/6 的广场图标」误判成 slot0 从而被隐藏。所以这里做「位置校验」：
+        //    只有当 cx 仍接近该槽位的原始中心（(slot+0.5)*unit）时才记录。
+        //    ⇒ 支持「后创建的 outlet 逐步补记」（userItem 由 _setupTabBarUserItem 晚于
+        //      _setupTabBarLottieItems 创建，此前一直漏记 → 头像是 0.9W、文字是 5/6 错位）。
         int slot = SSSlotOfCenterX(cx, unit);
+        CGFloat origCx = (slot + 0.5) * unit;
+        if (fabs(cx - origCx) > unit * 0.25) continue;  // 已被挪动 / 非常规位置 → 不记
         gOutletSlot[nm] = @(slot);
         SSLog(@"icon slot: %@ -> slot%d (cx=%.1f)", nm, slot, cx);
     }
@@ -334,6 +357,12 @@ static void SSRelayoutTabBarIcons(id bar) {
     CGFloat W = SSBarWidth(bar);
 
     SSMoveIconCenterX(SSCall0(bar, @"secondItem_upload"), W * (1.0 / 6.0));
+
+    // 兜底：userItem 名字唯一 = 「自己」头像容器（30×30），语义固定 slot4=0.9W→5/6。
+    // 它由 _setupTabBarUserItem 创建，晚于 _setupTabBarLottieItems，历史上一直漏记槽位
+    // （实测 dump slot=(null)）⇒ 头像留在 0.9W、文字已被挪到 5/6 ⇒ 错位。这里直接补上。
+    if (!gOutletSlot) gOutletSlot = [NSMutableDictionary dictionary];
+    if (!gOutletSlot[@"userItem"]) gOutletSlot[@"userItem"] = @(4);
 
     for (int i = 0; i < kIconOutletCount; i++) {
         NSString *nm = @(kIconOutlets[i]);
@@ -434,6 +463,22 @@ static void SSDumpTabBar(id bar, const char *tag) {
                   (int)sv.hidden, sv.alpha, (int)sv.userInteractionEnabled);
         }
     }
+
+    // 关键补充：dump SOTabBar 的 superview，以及它除 bar 之外的其它子视图 ——
+    // 排查「tab bar 之外」是否有浮层/容器盖住底栏（此前只 dump bar 自身，看不到外部遮挡，
+    // 很可能正是「刷新态后聊天点不动 / 文字不见」的真凶）。
+    UIView *sup = barV.superview;
+    if (sup) {
+        SSLog(@"dump[%s] SUPER %@ f=%@ bounds=%@ subviews=%lu", tag,
+              NSStringFromClass([sup class]), NSStringFromCGRect(sup.frame),
+              NSStringFromCGRect(sup.bounds), (unsigned long)sup.subviews.count);
+        for (UIView *ssv in sup.subviews) {
+            if (ssv == barV) continue;
+            SSLog(@"dump[%s]   SUPER.sv %@ f=%@ hid=%d a=%.2f ui=%d", tag,
+                  NSStringFromClass([ssv class]), NSStringFromCGRect(ssv.frame),
+                  (int)ssv.hidden, ssv.alpha, (int)ssv.userInteractionEnabled);
+        }
+    }
 }
 
 static void SSRelayoutTabBar(id bar) {
@@ -514,9 +559,9 @@ static void hook_tabBarLayoutSubviews(id self, SEL _cmd) {
     orig_tabBarLayoutSubviews(self, _cmd);
     if (gInTabBarLayout) return;
     gInTabBarLayout = YES;
-    // 兜底：万一 _setupTabBarLottieItems 的 hook 没被触发，这里补记一次槽位
-    // （此时我们还没动过图标，位置仍为原始值 → 记录正确）。仅在从未记录过时执行。
-    if (!gOutletSlot) SSRecordIconSlots(self);
+    // 逐步补记槽位：对「尚未记录」的 outlet，仅当位置仍接近某槽位原始中心时才记录
+    // （内部按名字去重 + 位置校验）。这样后创建的 userItem 也能被补上。
+    SSRecordIconSlots(self);
     SSApplyTabBarHiding(self);
     SSRelayoutTabBar(self);
     gInTabBarLayout = NO;
@@ -577,7 +622,33 @@ static void hook_updateSquareUploadView(id self, SEL _cmd, BOOL x) {
     }
     SSNeutralizeDecor(self);
 
-    if (kDiag && gSquareDumps < 2) { gSquareDumps++; SSDumpTabBar(self, "refresh"); }
+    if (kDiag && gSquareDumps < 3) { gSquareDumps++; SSDumpTabBar(self, "refresh"); }
+
+    // ⚠️ 关键（v1.21 结论）：dump[refresh] 显示「刷新态那一刻」底栏还是好的 ——
+    //    说明「聊天点不动 / 文字不见」是**刷新态之后**才发生（Soul 在刷新态后续还会改底栏）。
+    //    所以在刷新态后再**异步**纠正两次：0.5s / 1.4s 各重排一次，把 Soul 后续的改动纠回来。
+    //    · 异步（脱离当前 layout 时序）⇒ 不会在最外层 layout 内递归改 frame；
+    //    · SSRelayoutTabBar 内部「位置已对则不改」（|Δx|>0.5 才动）⇒ 状态收敛、不会死循环
+    //      （v1.17.1 的死循环是「改刷新图标 center + 同步触发 layout」互相激发，与此不同）。
+    static int gRecheckRounds = 0;
+    if (gRecheckRounds < 1) {                 // 每进程最多排一轮（两个时刻）
+        gRecheckRounds++;
+        __weak UIView *wb = (UIView *)self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIView *bar = wb; if (!bar) return;
+            SSApplyTabBarHiding(bar);
+            SSRelayoutTabBar(bar);
+            if (kDiag && gSquareDumps < 5) { gSquareDumps++; SSDumpTabBar(bar, "refresh+0.5s"); }
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.4 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIView *bar = wb; if (!bar) return;
+            SSApplyTabBarHiding(bar);
+            SSRelayoutTabBar(bar);
+            if (kDiag && gSquareDumps < 5) { gSquareDumps++; SSDumpTabBar(bar, "refresh+1.4s"); }
+        });
+    }
 }
 
 #pragma mark - 「默认落聊天页」：启动期改写 App 的 tab 选择
@@ -792,7 +863,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.20.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.21.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d diag=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kDiag);
