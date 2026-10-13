@@ -1,6 +1,19 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.12.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.13.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.13.0：修掉诊断观测盲区（之前多轮结论其实被 dump 截断误导）──
+//  **重大更正**：v1.8~v1.12 反复出现的「聊天页 pager 只有一个空容器」是假象 ——
+//  SSDescribeNode 有 `depth > 14` 截断，而聊天页 pager 的分页容器正好落在第 14 层，
+//  它的整棵子树从未被打印。所谓「空容器」一直是 dump 截断，不是真的空。
+//  本版：
+//    1) 全窗口 dump 深度 14 -> 40、条数 500 -> 6000，并给每个节点加「窗口绝对坐标」
+//       absx（用于识别「父容器 + 子视图双重偏移」）；
+//    2) 新增 SSDumpSubtree：从聊天页 pager 起用独立预算 dump 整棵子树（含每个页容器）；
+//    3) [vc] 行新增：viewAbsX / tableAbsX / tableAbsY / tableF，并打印 pager 的
+//       offset/content 与每个页容器的 frame/绝对 x/subviews 数；
+//    4) 新增 SSCellsSummary：打印会话表可视 cell 的类名 + 文本（判定 3 行到底是什么）；
+//    5) 定时（1.2/2.5/4/6s）自动复查聊天 Tab/列表 VC，不依赖用户操作。
 //
 //  ── v1.12.0：加「会话列表加载链」运行时探针 + 把启动劫持拆成可独立开关 ──
 //  现象：v1.11.0 首帧确实直接落聊天页（不再闪广场），但**多数重启后列表空白**，
@@ -339,8 +352,8 @@ static void hook_tabBarLayoutSubviews(id self, SEL _cmd) {
 
 #pragma mark - 诊断：完整视图树 dump
 
-static void SSDescribeNode(UIView *v, int depth, NSMutableString *out, int *count) {
-    if (*count > 500 || depth > 14) return;
+static void SSDescribeNode(UIView *v, int depth, int maxDepth, NSMutableString *out, int *count, int maxCount) {
+    if (*count > maxCount || depth > maxDepth) return;
     (*count)++;
     NSString *cn = NSStringFromClass([v class]);
     NSMutableString *extra = [NSMutableString string];
@@ -358,9 +371,60 @@ static void SSDescribeNode(UIView *v, int depth, NSMutableString *out, int *coun
         }
         [extra appendFormat:@" secs=%ld rows=[%@]", (long)secs, rows];
     }
+    // 窗口绝对坐标（防止「父容器和子视图双重偏移」这类问题被忽略）
+    CGRect ab = [v convertRect:v.bounds toView:nil];
+    [extra appendFormat:@" |absx=%.0f w=%.0f", ab.origin.x, ab.size.width];
     [out appendFormat:@"%*s%@ f=%@ h=%d a=%.1f%@\n",
         depth * 2, "", cn, NSStringFromCGRect(v.frame), v.hidden, v.alpha, extra];
-    for (UIView *sv in v.subviews) SSDescribeNode(sv, depth + 1, out, count);
+    for (UIView *sv in v.subviews) SSDescribeNode(sv, depth + 1, maxDepth, out, count, maxCount);
+}
+
+// 聚焦 dump：从任意视图起，用独立预算（不受全窗口 dump 的层数/条数限制影响）。
+// 之前 v1.8~v1.12 的「聊天页 pager 内容是空的」结论，其实是全窗口 dump 在第 14 层截断
+// 造成的假象 —— 聊天页 pager 的页容器正好在第 14 层，子树从未被打印。
+static void SSDumpSubtree(NSString *tag, UIView *root) {
+    if (!kDiag || !root) return;
+    NSMutableString *out = [NSMutableString stringWithFormat:@"\n==== subtree[%@] root=%@ ====",
+                            tag, NSStringFromClass([root class])];
+    int count = 0;
+    SSDescribeNode(root, 0, 30, out, &count, 2000);
+    [out appendString:@"\n==== subtree end ===="];
+    SSLogBlock(out);
+}
+
+// 从任意视图向上找聊天页的分页容器（SoulChatList.SOChatTabHScrollView）
+static UIView *SSPagerAncestor(UIView *v) {
+    UIView *cur = v;
+    int guard = 0;
+    while (cur && guard++ < 40) {
+        NSString *cn = NSStringFromClass([cur class]);
+        if ([cn containsString:@"SOChatTabHScrollView"]) return cur;
+        cur = cur.superview;
+    }
+    return nil;
+}
+
+// 会话列表 table 的可视 cell 摘要（类名 + 文本），判定「行里到底是什么」
+static NSString *SSCellsSummary(UITableView *tv) {
+    if (!tv) return @"";
+    NSArray<NSIndexPath *> *ips = [tv indexPathsForVisibleRows];
+    NSMutableString *s = [NSMutableString string];
+    [s appendFormat:@" vis=%lu", (unsigned long)ips.count];
+    NSInteger n = 0;
+    for (NSIndexPath *ip in ips) {
+        UITableViewCell *c = [tv cellForRowAtIndexPath:ip];
+        if (!c) continue;
+        NSMutableString *txt = [NSMutableString string];
+        for (UIView *sv in c.contentView.subviews) {
+            if ([sv isKindOfClass:[UILabel class]]) {
+                UILabel *l = (UILabel *)sv;
+                if (l.text.length) [txt appendFormat:@"|%@", l.text];
+            }
+        }
+        [s appendFormat:@" [%ld:%@%@]", (long)ip.row, NSStringFromClass([c class]), txt];
+        if (++n >= 6) break;
+    }
+    return s;
 }
 
 static void SSRunLayoutDump(NSString *tag) {
@@ -371,7 +435,7 @@ static void SSRunLayoutDump(NSString *tag) {
         [out appendFormat:@"\n-- window[%lu] %@ key=%d hidden=%d --",
             (unsigned long)i, NSStringFromClass([w class]), w.isKeyWindow, w.hidden];
         int count = 0;
-        SSDescribeNode(w, 0, out, &count);
+        SSDescribeNode(w, 0, 40, out, &count, 6000);
     }
     [out appendString:@"\n==== dump end ===="];
     SSLogBlock(out);
@@ -463,6 +527,7 @@ static void hook_tabCtrlViewDidLoad(id self, SEL _cmd) {
 }
 
 static void (*orig_tabCtrlViewDidAppear)(id, SEL, BOOL);
+static void SSProbeChatVCs(NSString *tag);   // 前置声明（定义在探针段）
 static void hook_tabCtrlViewDidAppear(id self, SEL _cmd, BOOL animated) {
     orig_tabCtrlViewDidAppear(self, _cmd, animated);
     SSLogTabVCs(self);
@@ -490,6 +555,7 @@ static void hook_tabCtrlViewDidAppear(id self, SEL _cmd, BOOL animated) {
             NSString *tag = [t stringValue];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 SSLogTabVCs(c);
+                SSProbeChatVCs([NSString stringWithFormat:@"t%@", tag]);
                 SSRunLayoutDump(tag);
             });
         }
@@ -545,10 +611,51 @@ static void SSLogVC(NSString *tag, id vc) {
     if (![c isViewLoaded]) { SSLog(@"[vc] %@ %p %@ view=NOT_LOADED", tag, c, NSStringFromClass([c class])); return; }
     UIView *v = c.view;
     UITableView *tv = SSFindTableIn(v, 0);
-    SSLog(@"[vc] %@ %p %@ view=(%.0f,%.0f,%.0f,%.0f) svc=%lu | %@",
+    NSString *extra = @"";
+    if ([NSStringFromClass([c class]) containsString:@"ChatList"] && tv) {
+        extra = SSCellsSummary(tv);
+    }
+    CGRect vAbs = [v convertRect:v.bounds toView:nil];
+    CGRect tAbs = tv ? [tv convertRect:tv.bounds toView:nil] : CGRectZero;
+    SSLog(@"[vc] %@ %p %@ view=(%.0f,%.0f,%.0f,%.0f) viewAbsX=%.0f svc=%lu | %@%@ tableAbsX=%.0f tableAbsY=%.0f(tableF=%@)",
           tag, c, NSStringFromClass([c class]),
           v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height,
-          (unsigned long)v.subviews.count, SSRowSummary(tv));
+          vAbs.origin.x, (unsigned long)v.subviews.count, SSRowSummary(tv), extra,
+          tAbs.origin.x, tAbs.origin.y, tv ? NSStringFromCGRect(tv.frame) : @"-");
+
+    // 聊天页：把 pager 子树（含每个页容器）完整 dump 出来，看清内容到底挂在第几页。
+    // 节流 1.5s，避免 VC 生命周期高频回调把日志刷爆。
+    UIView *pager = SSPagerAncestor(v);
+    if (pager) {
+        // 紧凑一行：pager 的 offset/content 与每个页容器的 frame/绝对 x（每次都打）
+        if ([pager isKindOfClass:[UIScrollView class]]) {
+            UIScrollView *ps = (UIScrollView *)pager;
+            NSMutableString *kids = [NSMutableString string];
+            for (UIView *pg in pager.subviews) {
+                CGRect ab = [pg convertRect:pg.bounds toView:nil];
+                [kids appendFormat:@" [%@ f=%@ absx=%.0f sv=%lu]",
+                 NSStringFromClass([pg class]), NSStringFromCGRect(pg.frame),
+                 ab.origin.x, (unsigned long)pg.subviews.count];
+            }
+            SSLog(@"[vc]   pager off=%.0f content=%.0f n=%lu%@",
+                  ps.contentOffset.x, ps.contentSize.width,
+                  (unsigned long)pager.subviews.count, kids);
+        }
+        static NSTimeInterval lastDump = 0;
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        if (now - lastDump > 1.5) {
+            lastDump = now;
+            SSDumpSubtree(tag, pager);
+        }
+    }
+}
+
+// 保留最近一次出现过的聊天 Tab / 会话列表 VC，供定时探针复查（无需用户操作）
+static __weak id gChatTabVC = nil;
+static __weak id gChatListVC = nil;
+static void SSProbeChatVCs(NSString *tag) {
+    if (gChatTabVC)  SSLogVC([tag stringByAppendingString:@" tabVC"], gChatTabVC);
+    if (gChatListVC) SSLogVC([tag stringByAppendingString:@" listVC"], gChatListVC);
 }
 
 // —— SOChatTabViewController（聊天 Tab 根 VC）——
@@ -557,7 +664,7 @@ static void hook_ctvc_viewDidLoad(id s, SEL c) { orig_ctvc_viewDidLoad(s, c); SS
 static void (*orig_ctvc_viewWillAppear)(id, SEL, BOOL);
 static void hook_ctvc_viewWillAppear(id s, SEL c, BOOL a) { orig_ctvc_viewWillAppear(s, c, a); SSLogVC(@"SOChatTabVC viewWillAppear", s); }
 static void (*orig_ctvc_viewDidAppear)(id, SEL, BOOL);
-static void hook_ctvc_viewDidAppear(id s, SEL c, BOOL a) { orig_ctvc_viewDidAppear(s, c, a); SSLogVC(@"SOChatTabVC viewDidAppear", s); }
+static void hook_ctvc_viewDidAppear(id s, SEL c, BOOL a) { orig_ctvc_viewDidAppear(s, c, a); gChatTabVC = s; SSLogVC(@"SOChatTabVC viewDidAppear", s); }
 static void (*orig_ctvc_viewWillDisappear)(id, SEL, BOOL);
 static void hook_ctvc_viewWillDisappear(id s, SEL c, BOOL a) { orig_ctvc_viewWillDisappear(s, c, a); SSLogVC(@"SOChatTabVC viewWillDisappear", s); }
 static void (*orig_ctvc_viewDidDisappear)(id, SEL, BOOL);
@@ -573,7 +680,7 @@ static void hook_clvc_viewDidLoad(id s, SEL c) { orig_clvc_viewDidLoad(s, c); SS
 static void (*orig_clvc_viewWillAppear)(id, SEL, BOOL);
 static void hook_clvc_viewWillAppear(id s, SEL c, BOOL a) { orig_clvc_viewWillAppear(s, c, a); SSLogVC(@"SOChatListVC viewWillAppear", s); }
 static void (*orig_clvc_viewDidAppear)(id, SEL, BOOL);
-static void hook_clvc_viewDidAppear(id s, SEL c, BOOL a) { orig_clvc_viewDidAppear(s, c, a); SSLogVC(@"SOChatListVC viewDidAppear", s); }
+static void hook_clvc_viewDidAppear(id s, SEL c, BOOL a) { orig_clvc_viewDidAppear(s, c, a); gChatListVC = s; SSLogVC(@"SOChatListVC viewDidAppear", s); }
 static void (*orig_clvc_viewWillDisappear)(id, SEL, BOOL);
 static void hook_clvc_viewWillDisappear(id s, SEL c, BOOL a) { orig_clvc_viewWillDisappear(s, c, a); SSLogVC(@"SOChatListVC viewWillDisappear", s); }
 static void (*orig_clvc_initData)(id, SEL);
@@ -681,7 +788,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
             if (w) kHjWindow = [w doubleValue];
         }
 
-        SSLog(@"=== SoulSlim v1.12.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.13.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d diag=%d | aigc_get=%d aigc_set=%d aigc_hide=%d aigc_action=%d | hj_setsel=%d hj_seltype=%d hj_fallback=%d hj_window=%.1f",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kDiag,

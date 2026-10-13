@@ -1,8 +1,8 @@
 Package: com.huhansibuxin.soulslim
 Name: SoulSlim
-Version: 1.12.0
+Version: 1.13.0
 Architecture: iphoneos-arm64
-Description: SOUL 精简：隐藏底部「星球」「发布瞬间」两个按钮、移除聊天输入栏 AI 灯泡、关闭输入联想表情、隐藏未开键盘那一排快捷功能（仅视觉）、底部重排为 广场/聊天/自己 平均分布。v1.12.0 针对「首帧直接落聊天页后列表多数情况下空白」加入会话列表加载链运行时探针（hook SOChatTabViewController / SOChatListViewController 的生命周期与 _loadConversationList/_updateTableView/_fetchConversations，直接打印列表行数），并把启动劫持拆成 hj_setsel / hj_seltype / hj_fallback / hj_window 四个 cfg 开关以便二分定位是哪一句破坏了列表加载（缺省 hj_setsel=0、hj_seltype=1、hj_fallback=0）。单 dylib，TrollFools 注入。
+Description: SOUL 精简：隐藏底部「星球」「发布瞬间」两个按钮、移除聊天输入栏 AI 灯泡、关闭输入联想表情、隐藏未开键盘那一排快捷功能（仅视觉）、底部重排为 广场/聊天/自己 平均分布。v1.13.0 为纯诊断构建：修正此前多轮「聊天页 pager 是空的」误判（实为视图树 dump 在第 14 层被截断造成的假象）；dump 深度放宽到 40 层并给每个节点加窗口绝对坐标，新增从聊天页 pager 起的独立子树 dump、会话表可视 cell 文本打印、pager 每个页容器的 frame/绝对 x、以及 1.2/2.5/4/6 秒自动复查，用于定位「首帧直接落聊天页后列表空白」。单 dylib，TrollFools 注入。
 Maintainer: huhansibuxin
 Author: huhansibuxin
 Section: Tweaks
