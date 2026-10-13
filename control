@@ -1,0 +1,9 @@
+Package: com.huhansibuxin.soulslim
+Name: SoulSlim
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: SOUL 精简：隐藏底部「星球」与「发布瞬间」两个按钮，并移除聊天输入栏右侧的 AI(AIGC) 灯泡按钮。单 dylib，TrollFools 注入。
+Maintainer: huhansibuxin
+Author: huhansibuxin
+Section: Tweaks
+Depends: ellekit

@@ -1,0 +1,9 @@
+{
+  Filter = {
+    Bundles = (
+      "com.soulapp.cn",
+      "com.soulapp.cn.SoulWidgetExtension",
+      "com.soulapp.cn.SoulShareExtension"
+    );
+  };
+}
