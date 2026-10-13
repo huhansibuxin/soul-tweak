@@ -1,6 +1,6 @@
 Package: com.huhansibuxin.soulslim
 Name: SoulSlim
-Version: 1.13.0
+Version: 1.13.1
 Architecture: iphoneos-arm64
 Description: SOUL 精简：隐藏底部「星球」「发布瞬间」两个按钮、移除聊天输入栏 AI 灯泡、关闭输入联想表情、隐藏未开键盘那一排快捷功能（仅视觉）、底部重排为 广场/聊天/自己 平均分布。v1.13.0 为纯诊断构建：修正此前多轮「聊天页 pager 是空的」误判（实为视图树 dump 在第 14 层被截断造成的假象）；dump 深度放宽到 40 层并给每个节点加窗口绝对坐标，新增从聊天页 pager 起的独立子树 dump、会话表可视 cell 文本打印、pager 每个页容器的 frame/绝对 x、以及 1.2/2.5/4/6 秒自动复查，用于定位「首帧直接落聊天页后列表空白」。单 dylib，TrollFools 注入。
 Maintainer: huhansibuxin

@@ -135,6 +135,9 @@ static BOOL     kHjSelType   = YES;  // 是否改写 selectTabWithType:（默认
 static BOOL     kHjFallback  = NO;   // 窗口关闭后是否补切一次（默认关 —— 疑似二次切换有害）
 static double   kHjWindow    = 2.5;  // 劫持窗秒数
 
+// v1.13.0 自我修复开关：仅当检测到「聊天列表表被顶到屏幕外」时才动手（健康时不触发）
+static BOOL     kHealPager   = YES;
+
 // aigc 子开关（v1.7.0，用于精确定位是哪一句干掉聊天记录）
 static BOOL kAigcGet        = YES;  // 覆盖 getter showAIGCChatTopicBtn -> NO（已证与聊天记录无关，恢复）
 static BOOL kAigcSet        = YES;  // 强制 setter 参数为 NO
@@ -653,7 +656,66 @@ static void SSLogVC(NSString *tag, id vc) {
 // 保留最近一次出现过的聊天 Tab / 会话列表 VC，供定时探针复查（无需用户操作）
 static __weak id gChatTabVC = nil;
 static __weak id gChatListVC = nil;
+
+// ---------------------------------------------------------------------------
+// 自我修复（受守卫保护）：只有「聊天列表表被顶到屏幕外」时才动手。
+// 判据：表格在窗口坐标系里的可视横向区间与 [0, winW] 无交集 → 说明它被顶出屏幕
+//（典型成因：pager 页容器已在 x=430，而列表 VC 的 view 自身又带 430 偏移 → 双重偏移）。
+// 健康状态下判据恒不成立 ⇒ 绝不会误伤。
+// ---------------------------------------------------------------------------
+static void SSHealChatListOffscreen(void) {
+    if (!kHealPager || !gChatListVC) return;
+    if (![gChatListVC isKindOfClass:[UIViewController class]]) return;
+    UIViewController *c = (UIViewController *)gChatListVC;
+    if (![c isViewLoaded]) return;
+    UIView *v = c.view;
+    UITableView *tv = SSFindTableIn(v, 0);
+    if (!tv) return;
+
+    CGFloat winW = [UIScreen mainScreen].bounds.size.width;
+    CGRect tAbs = [tv convertRect:tv.bounds toView:nil];
+    BOOL visible = (tAbs.origin.x < winW - 20.0) && (tAbs.origin.x + tAbs.size.width > 20.0);
+    if (visible) return;
+
+    SSLog(@"[heal] chat table OFFSCREEN absX=%.0f w=%.0f winW=%.0f viewAbsX=%.0f -> correcting",
+          tAbs.origin.x, tAbs.size.width, winW, [v convertRect:v.bounds toView:nil].origin.x);
+
+    UIView *sup = v.superview;
+    if (sup) {
+        CGFloat targetX = 0;
+        if ([sup isKindOfClass:[UIScrollView class]]) {
+            targetX = ((UIScrollView *)sup).contentOffset.x;   // 与视口槽对齐
+        }
+        CGRect f = v.frame;
+        CGFloat oldX = f.origin.x;
+        if (fabs(oldX - targetX) > 1.0) {
+            f.origin.x = targetX;
+            v.frame = f;
+            SSLog(@"[heal]   listVC.view.x %.0f -> %.0f", oldX, targetX);
+        }
+    }
+
+    // 兜底：把 pager 滚到「真正含这张表」的页
+    UIView *pager = SSPagerAncestor(v);
+    if (pager && [pager isKindOfClass:[UIScrollView class]]) {
+        UIScrollView *ps = (UIScrollView *)pager;
+        CGRect inPager = [tv convertRect:tv.bounds toView:pager];
+        CGFloat want = inPager.origin.x;
+        CGFloat maxOff = MAX(0.0, ps.contentSize.width - ps.bounds.size.width);
+        want = MAX(0.0, MIN(want, maxOff));
+        if (fabs(ps.contentOffset.x - want) > 1.0) {
+            SSLog(@"[heal]   pager offset %.0f -> %.0f (want=%.0f max=%.0f)", ps.contentOffset.x, want, inPager.origin.x, maxOff);
+            [ps setContentOffset:CGPointMake(want, ps.contentOffset.y) animated:NO];
+        }
+    }
+
+    CGRect tAbs2 = [tv convertRect:tv.bounds toView:nil];
+    SSLog(@"[heal]   after: table absX=%.0f viewAbsX=%.0f",
+          tAbs2.origin.x, [v convertRect:v.bounds toView:nil].origin.x);
+}
+
 static void SSProbeChatVCs(NSString *tag) {
+    SSHealChatListOffscreen();
     if (gChatTabVC)  SSLogVC([tag stringByAppendingString:@" tabVC"], gChatTabVC);
     if (gChatListVC) SSLogVC([tag stringByAppendingString:@" listVC"], gChatListVC);
 }
@@ -680,7 +742,15 @@ static void hook_clvc_viewDidLoad(id s, SEL c) { orig_clvc_viewDidLoad(s, c); SS
 static void (*orig_clvc_viewWillAppear)(id, SEL, BOOL);
 static void hook_clvc_viewWillAppear(id s, SEL c, BOOL a) { orig_clvc_viewWillAppear(s, c, a); SSLogVC(@"SOChatListVC viewWillAppear", s); }
 static void (*orig_clvc_viewDidAppear)(id, SEL, BOOL);
-static void hook_clvc_viewDidAppear(id s, SEL c, BOOL a) { orig_clvc_viewDidAppear(s, c, a); gChatListVC = s; SSLogVC(@"SOChatListVC viewDidAppear", s); }
+static void hook_clvc_viewDidAppear(id s, SEL c, BOOL a) {
+    orig_clvc_viewDidAppear(s, c, a);
+    gChatListVC = s;
+    SSLogVC(@"SOChatListVC viewDidAppear", s);
+    // 出现后 0.3s 复查一次：若表被顶到屏幕外，立刻拉回来
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SSHealChatListOffscreen();
+    });
+}
 static void (*orig_clvc_viewWillDisappear)(id, SEL, BOOL);
 static void hook_clvc_viewWillDisappear(id s, SEL c, BOOL a) { orig_clvc_viewWillDisappear(s, c, a); SSLogVC(@"SOChatListVC viewWillDisappear", s); }
 static void (*orig_clvc_initData)(id, SEL);
@@ -787,13 +857,15 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
             id w = SSFlags()[@"hj_window"];
             if (w) kHjWindow = [w doubleValue];
         }
+        // v1.13.0 自我修复（有守卫：仅在表格被顶到屏幕外时触发）
+        kHealPager      = SSFlag(@"heal_pager",   YES);
 
         SSLog(@"=== SoulSlim v1.13.0 loaded (pid=%d) ===", getpid());
-        SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d diag=%d | aigc_get=%d aigc_set=%d aigc_hide=%d aigc_action=%d | hj_setsel=%d hj_seltype=%d hj_fallback=%d hj_window=%.1f",
+        SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d diag=%d | aigc_get=%d aigc_set=%d aigc_hide=%d aigc_action=%d | hj_setsel=%d hj_seltype=%d hj_fallback=%d hj_window=%.1f | heal=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kDiag,
               kAigcGet, kAigcSet, kAigcHide, kAigcAction,
-              kHjSetSel, kHjSelType, kHjFallback, kHjWindow);
+              kHjSetSel, kHjSelType, kHjFallback, kHjWindow, kHealPager);
 
         Class tabBar = SSClass(@"SOTabBar");
         SSHook(tabBar, @"_setupTabBarLottieItems", (IMP)&hook_setupTabBarLottieItems, (IMP *)&orig_setupTabBarLottieItems);
