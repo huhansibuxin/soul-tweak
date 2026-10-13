@@ -1,6 +1,25 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.23.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.24.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.24.0：位置守护（KVO 盯 center.x）—— 根治「刷新态后中间点不动 / 聊天字消失」──
+//    v1.23 设备日志实锤：`hitTest MID` 从未打印过 TAKE-BACK，即**夺回分支一次没进**
+//    （chat=null 或 contains=false）；而 dump[refresh]/[+0.5s]/[+1.4s] 三次快照底栏**都正常**
+//    （BTN[3] label=聊天、frame={174,1,82,48}、hid=0），且 [refresh+1.4s] 之后日志又冒出一次
+//    `hide publish button (idx2)` ⇒ **Soul 在 1.4s 之后还有异步重布局**，把我们已经摆到
+//    1/6 · 1/2 · 5/6 的按钮/图标覆盖回原位：
+//      · 按钮被挪走 ⇒ 中间没按钮 ⇒ 点不动、「聊天」两字跑到别处（用户看到「字不见」）；
+//      · 图标留在新位、文字被挪走 ⇒ 文字与图标错位。
+//    仅在 0.5s / 1.4s 各纠一次**够不着**更晚的动作（上一版正因此一直没修好）。
+//    修法：
+//      ① 新增 SSFrameGuard（KVO 盯 center.x，单例观察者 + 关联对象去重）：谁来改、何时改，
+//         一旦偏离目标即刻拨回；拨回后位置已对 ⇒ 自动收敛，不会死循环（规避 v1.17.1 教训）。
+//         挂了「广场/聊天/自己」三个按钮 + 对应三个图标。
+//      ② hitTest 夺回改为**几何判定**（|x-0.5W| 而非依赖按钮当前 frame，frame 可能已被挪走），
+//         并把聊天按钮识别加**序号兜底**（btns[3]），保证 chat 永不为 nil；找不到也**绝不返回 nil**
+//         （返回 nil 会穿透到内容层 —— 老板实测「点中间又穿透回聊天界面」）。
+//      ③ 刷新态后的异步纠正点由 0.5/1.4s 扩到 0.5/1.4/3/6s，覆盖 Soul 的更晚动作。
+//    v1.22 的硬屏蔽 + 复活守护、v1.23 的掐长按手势全部保留。
 //
 //  ── v1.23.0：命中夺回 —— 根治「中间聊天点不动 / 长按弹发帖」──
 //    v1.22 日志实锤：点击底栏中间时，SOTabBar 的 hitTest:withEvent: 返回的是
@@ -280,6 +299,53 @@ static void SSGuardAgainstRevive(UIView *v) {
            context:NULL];
 }
 
+// ---- 位置守护（KVO 盯 center.x，事件驱动、零轮询）--------------------------------
+// 真因（v1.23 设备日志 + 老板实测）：dump[refresh] / [+0.5s] / [+1.4s] 三次快照底栏都正常，
+// 但 [refresh+1.4s] 之后日志里又冒出一次 `hide publish button (idx2)` —— 说明 **Soul 在刷新态
+// 之后还会异步重新布局 tab 按钮 / 图标**，把我们已经摆到 1/6 · 1/2 · 5/6 的位置覆盖回原位：
+//   · 按钮被挪走 ⇒ 中间没按钮 ⇒ 点不动、「聊天」两字跑到别处（用户看到「字不见」）；
+//   · 图标留在新位、文字被挪走 ⇒ 图标与文字错位。
+// 仅在 0.5s / 1.4s 各纠一次**够不着**更晚的动作。改用 KVO 盯住每个目标视图的 center：
+// 一旦偏离目标即刻拨回。拨回后位置已对，下次回调 |Δ|<=1 不再动 ⇒ 自动收敛，不会死循环
+// （规避 v1.17.1「改 frame 触发 layout 再改」的死循环教训）。
+static NSMutableDictionary<NSString *, NSNumber *> *gGuardTargetX = nil;
+
+@interface SSFrameGuard : NSObject
+@end
+@implementation SSFrameGuard
+- (void)observeValueForKeyPath:(NSString *)kp ofObject:(id)obj
+                        change:(NSDictionary *)ch context:(void *)ctx {
+    if (![obj isKindOfClass:[UIView class]]) return;
+    UIView *v = (UIView *)obj;
+    if (v.hidden || v.alpha < 0.01) return;
+    NSNumber *tn = gGuardTargetX[[NSString stringWithFormat:@"%p", v]];
+    if (!tn) return;
+    CGFloat tx = tn.doubleValue, cx = v.center.x;
+    if (fabs(cx - tx) > 1.0) {
+        static int gFixedFrames = 0;
+        if (gFixedFrames < 60) { gFixedFrames++;
+            SSLog(@"frame guard: %@ cx %.0f -> %.0f", NSStringFromClass([v class]), cx, tx); }
+        CGPoint c = v.center; c.x = tx; v.center = c;
+    }
+}
+@end
+
+static SSFrameGuard *gFrameGuard = nil;
+static void SSGuardFrame(UIView *v, CGFloat tx) {
+    if (!v) return;
+    static const void *kFrameGuardKey = &kFrameGuardKey;
+    if (objc_getAssociatedObject(v, kFrameGuardKey)) {
+        gGuardTargetX[[NSString stringWithFormat:@"%p", v]] = @(tx);   // 目标可能因屏宽变化更新
+        return;
+    }
+    if (!gFrameGuard)   gFrameGuard = [SSFrameGuard new];
+    if (!gGuardTargetX) gGuardTargetX = [NSMutableDictionary dictionary];
+    gGuardTargetX[[NSString stringWithFormat:@"%p", v]] = @(tx);
+    objc_setAssociatedObject(v, kFrameGuardKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [v addObserver:gFrameGuard forKeyPath:@"center"
+           options:NSKeyValueObservingOptionNew context:NULL];
+}
+
 static NSString *SSButtonLabelText(UIView *btn) {
     for (UIView *sv in btn.subviews) {
         id t = SSCall0(sv, @"text");
@@ -318,10 +384,15 @@ static NSArray<UIView *> *SSOrderedTabBarButtons(UIView *barV) {
 // 命中重定向要频繁调用，故用 gChatBtn 缓存（weak，重建时自动失效并回落查找）。
 static UIView *gChatBtn = nil;
 static UIView *SSFindChatButton(UIView *barV) {
-    for (UIView *b in SSOrderedTabBarButtons(barV)) {
+    NSArray<UIView *> *btns = SSOrderedTabBarButtons(barV);
+    for (UIView *b in btns) {
         NSString *lab = SSButtonLabelText(b);
         if ([lab isEqualToString:@"聊天"]) return b;
     }
+    // 序号兜底（不依赖文案）：设备 dump 铁证 —— UITabBarButton[3] 即「聊天」。
+    // 文案比较在极端时机可能取不到 text（label 尚未建好 / 被临时清空），兜底可保证
+    // 夺回逻辑永远拿得到按钮，不会因 chat=nil 而静默失效。
+    if (btns.count >= 4) return btns[3];
     return nil;
 }
 static UIView *SSChatButton(UIView *barV) {
@@ -459,6 +530,7 @@ static void SSRelayoutTabBarIcons(id bar) {
     CGFloat W = SSBarWidth(bar);
 
     SSMoveIconCenterX(SSCall0(bar, @"secondItem_upload"), W * (1.0 / 6.0));
+    SSGuardFrame((UIView *)SSCall0(bar, @"secondItem_upload"), W * (1.0 / 6.0));
 
     // 兜底：userItem 名字唯一 = 「自己」头像容器（30×30），语义固定 slot4=0.9W→5/6。
     // 它由 _setupTabBarUserItem 创建，晚于 _setupTabBarLottieItems，历史上一直漏记槽位
@@ -474,9 +546,9 @@ static void SSRelayoutTabBarIcons(id bar) {
         NSNumber *sn = gOutletSlot ? gOutletSlot[nm] : nil;
         if (!sn) continue;                             // 槽位未知 → 一律不动，避免误伤
         switch (sn.intValue) {
-            case 1: SSMoveIconCenterX(v, W * (1.0 / 6.0)); break;
-            case 3: SSMoveIconCenterX(v, W * 0.5);         break;
-            case 4: SSMoveIconCenterX(v, W * (5.0 / 6.0)); break;
+            case 1: SSMoveIconCenterX(v, W * (1.0 / 6.0)); SSGuardFrame(v, W * (1.0 / 6.0)); break;
+            case 3: SSMoveIconCenterX(v, W * 0.5);         SSGuardFrame(v, W * 0.5);         break;
+            case 4: SSMoveIconCenterX(v, W * (5.0 / 6.0)); SSGuardFrame(v, W * (5.0 / 6.0)); break;
             default:   // slot0 星球 / slot2 发布 → 彻底屏蔽（含子树交互/手势）
                 SSHardKillView(v);
                 SSGuardAgainstRevive(v);
@@ -605,40 +677,45 @@ static UIView *(*orig_tabBarHitTest)(id, SEL, CGPoint, UIEvent *);
 static UIView *hook_tabBarHitTest(id self, SEL _cmd, CGPoint p, UIEvent *e) {
     UIView *hit = orig_tabBarHitTest(self, _cmd, p, e);
     UIView *barV = (UIView *)self;
+    CGFloat W = barV.bounds.size.width;
+    CGFloat H = barV.bounds.size.height;
 
-    // ---- 命中夺回（真正的修复）：点在「聊天按钮」矩形内 → 强制返回聊天按钮 ----
-    // Soul 把中间区域的命中给了 SOTabBar 自身，导致点击/长按都落到 bar（聊天点不动 + 长按弹发帖）。
-    if (kRelayoutTabBar) {
+    // ---- 命中夺回（真正的修复，改为**几何判定**，不依赖按钮当前 frame）----
+    // Soul 把中间区（原凸起「发布」按钮处）的命中直接交给 SOTabBar 自身（v1.22 日志实锤
+    // hitTest 返回 SOTabBar / nil，而不是聊天按钮）⇒ 点击落 bar 不切 tab（聊天点不动）、
+    // 长按落 bar 触发发帖。这里把**中间区**的命中无条件还给聊天按钮。
+    // ⚠️ 用几何（|x-0.5W| 判定）而非 CGRectContainsPoint(chat.frame)：因为 Soul 会把按钮
+    //    挪走，缓存的 frame 可能已过期；几何判定与按钮当前位置无关，永远有效。
+    // ⚠️ 与曾被否决的「返回 nil 穿透」方向相反：这里只夺回中间区，其它区域原样返回。
+    BOOL inMid = (W > 1.0 && p.y >= -8.0 && p.y <= H + 8.0 &&
+                  fabs(p.x - W / 2.0) <= W * 0.17);
+    if (inMid && kRelayoutTabBar) {
         UIView *chat = SSChatButton(barV);
-        if (chat && !chat.hidden && chat.alpha > 0.01 && CGRectContainsPoint(chat.frame, p)) {
-            if (hit != chat) {
-                static int gTake = 0;
-                if (gTake < 20) { gTake++;
-                    SSLog(@"hitTest: take-back mid p=(%.0f,%.0f) %@ -> CHAT(聊天)", p.x, p.y,
-                          hit ? NSStringFromClass([hit class]) : @"(nil)"); }
-                return chat;
-            }
-            return hit;
+        static int gMidDumps = 0;
+        if (gMidDumps < 40) { gMidDumps++;
+            SSLog(@"hitTest MID p=(%.0f,%.0f) bar=%.0fx%.0f hit=%@ chat=%@ cf=%@ ctr=%d",
+                  p.x, p.y, W, H,
+                  hit ? NSStringFromClass([hit class]) : @"(nil)",
+                  chat ? NSStringFromClass([chat class]) : @"(nil)",
+                  chat ? NSStringFromCGRect(chat.frame) : @"-",
+                  chat ? (int)CGRectContainsPoint(chat.frame, p) : -1);
         }
+        if (chat) {
+            chat.userInteractionEnabled = YES;             // 保险：确保可交互
+            static int gTakeBack = 0;
+            if (gTakeBack < 40) { gTakeBack++;
+                SSLog(@"hitTest TAKE-BACK mid -> chat(%@)", NSStringFromClass([chat class])); }
+            return chat;
+        }
+        return barV;    // 极端兜底：找不到按钮也**绝不返回 nil**（返回 nil 会穿透到内容层）
     }
 
-    // ---- 诊断（仅 diag）：记录中间区命中链 ----
+    // 非中间区：仅诊断记录（看「点别处会不会返回 nil 造成穿透」），不改返回值。
     if (kDiag) {
-        CGFloat W = barV.bounds.size.width;
-        if (p.y >= 0 && fabs(p.x - W / 2.0) < 70.0) {
-            static int gHitDumps = 0;
-            if (gHitDumps < 20) {
-                gHitDumps++;
-                NSMutableString *chain = [NSMutableString string];
-                UIView *v = hit; int d = 0;
-                while (v && d < 6) {
-                    [chain appendFormat:@"%@(ui=%d,hid=%d) < ", NSStringFromClass([v class]),
-                     (int)v.userInteractionEnabled, (int)v.hidden];
-                    v = v.superview; d++;
-                }
-                SSLog(@"hitTest mid p=(%.0f,%.0f) -> %@ | %@", p.x, p.y,
-                      hit ? NSStringFromClass([hit class]) : @"(nil)", chain);
-            }
+        static int gOtherDumps = 0;
+        if (gOtherDumps < 15) { gOtherDumps++;
+            SSLog(@"hitTest OTHER p=(%.0f,%.0f) hit=%@", p.x, p.y,
+                  hit ? NSStringFromClass([hit class]) : @"(nil)");
         }
     }
     return hit;
@@ -699,6 +776,14 @@ static void SSRelayoutTabBar(id bar) {
     // 缓存聊天按钮（供 hitTest 夺回用）+ 掐掉 bar 自身的长按手势（防「长按中间弹发帖」）。
     gChatBtn = SSFindChatButton(barV);
     SSKillBarLongPress(barV);
+
+    // 给三个目标按钮挂位置守护：Soul 在刷新态之后会异步把它们挪回原位（导致「中间没按钮
+    // ⇒ 点不动 / 文字跑到别处」，且与已被守护的图标错位）。KVO 一偏离即拨回，收敛无死循环。
+    if (btns.count >= 5) {
+        if (!btns[1].hidden) SSGuardFrame(btns[1], W * (1.0 / 6.0));
+        if (!btns[3].hidden) SSGuardFrame(btns[3], W * 0.5);
+        if (!btns[4].hidden) SSGuardFrame(btns[4], W * (5.0 / 6.0));
+    }
 }
 
 #pragma mark - SOTabBar hooks
@@ -814,6 +899,21 @@ static void hook_updateSquareUploadView(id self, SEL _cmd, BOOL x) {
             SSApplyTabBarHiding(bar);
             SSRelayoutTabBar(bar);
             if (kDiag && gSquareDumps < 5) { gSquareDumps++; SSDumpTabBar(bar, "refresh+1.4s"); }
+        });
+        // +3s / +6s：v1.23 日志显示 [refresh+1.4s] 之后 Soul 还会再动一次底栏
+        //（紧接着又打印 hide publish button idx2）⇒ 补两个更晚的纠正点兜住。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIView *bar = wb; if (!bar) return;
+            SSApplyTabBarHiding(bar);
+            SSRelayoutTabBar(bar);
+            if (kDiag) SSDumpTabBar(bar, "refresh+3s");
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIView *bar = wb; if (!bar) return;
+            SSApplyTabBarHiding(bar);
+            SSRelayoutTabBar(bar);
         });
     }
 }
@@ -1030,7 +1130,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.23.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.24.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d diag=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kDiag);

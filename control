@@ -1,9 +1,9 @@
-Package: com.huhansibuxin.soulslim
+Package: com.huhansi.soulslim
 Name: SoulSlim
-Version: 1.23.0
+Version: 1.24.0
 Architecture: iphoneos-arm64
-Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、收掉未开键盘那一排快捷功能、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.23.0 命中夺回，根治「中间聊天点不动 / 长按弹发帖」——v1.22 实机日志实锤：点击底栏中间时 SOTabBar 的 hitTest:withEvent: 返回的是 SOTabBar 自身（甚至 nil），而非聊天按钮（启动早期曾返回 UITabBarButton，之后变了）。即 Soul 把中间区域（原「发布」凸起按钮处）的命中交给了 bar 自身处理，于是点击落到 bar 不切 tab（聊天点不动）、长按也落到 bar 触发发帖（与刷新态无关）。隐藏子按钮拦不住，因为 Soul 不走子按钮。修法：hook SOTabBar hitTest:withEvent:，把落在聊天按钮 frame 内的命中强制还给聊天按钮，其它区域一律原样返回（与 v1.19 被否决的「返回 nil 穿透」方向相反，仅覆盖聊天按钮矩形，不误伤其它）；并掐掉 bar 自身的长按手势。v1.22 的硬屏蔽 + KVO 复活守护保留。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，relayout=0 关闭底部重排与命中夺回，diag=0 关日志。单 dylib，TrollFools 注入。
-Maintainer: huhansibuxin
-Author: huhansibuxin
+Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、收掉未开键盘那一排快捷功能、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.24.0 位置守护（KVO 盯 center.x）—— 根治「刷新态后中间点不动 / 聊天字消失」。v1.23 日志实锤：夺回分支从未触发（TAKE-BACK 未打印），而 dump[refresh]/[+0.5s]/[+1.4s] 三次快照底栏都正常、且 [refresh+1.4s] 之后又冒一次 hide publish button (idx2) ⇒ Soul 在 1.4s 之后还有异步重布局，把已摆到 1/6·1/2·5/6 的按钮/图标覆盖回原位（按钮被挪走 ⇒ 中间没按钮 ⇒ 点不动、聊天两字跑到别处；图标留新位 ⇒ 文字与图标错位）。修法：① 新增 SSFrameGuard（KVO 盯 center.x，单例观察者 + 关联对象去重）—— 谁来改何时改、一偏离即刻拨回，拨回后位置已对自动收敛无死循环；挂了三个按钮 + 三个图标。② hitTest 夺回改几何判定（|x-0.5W|，不依赖可能已过期的按钮 frame），聊天按钮识别加序号兜底（btns[3]）保证 chat 永不为 nil，找不到也绝不返回 nil（返回 nil 会穿透到内容层）。③ 刷新态后异步纠正点由 0.5/1.4s 扩到 0.5/1.4/3/6s。v1.22 硬屏蔽 + 复活守护、v1.23 掐长按手势全部保留。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，relayout=0 关闭底部重排与命中夺回，diag=0 关日志。单 dylib，TrollFools 注入。
+Maintainer: huhansi
+Author: huhansi
 Section: Tweaks
 Depends: mobilesubstrate
