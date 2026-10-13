@@ -1,6 +1,21 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.19.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.20.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.20.0：修两个「改了多次都没对」的底栏硬伤（均由 v1.19 设备日志实锤）──
+//   日志数据（bar 宽 430，5 等分每格 86）：
+//     · 本机是 B 分支：firstItem=slot0(星球)、secondItem=slot1(广场)、fourthItem=slot3(聊天)，
+//       partyItem_* 全是 nil。
+//     · 坑1「自己 文字与头像错位」：v1.19 重写 kIconOutlets 时把 **userItem（自己头像容器 30×30）漏了**，
+//       它一直留在原始 0.9W=387.5 不动；而「自己」UITabBarButton（含文字）已被移到 5/6=358.33
+//       ⇒ 文字在 358、头像在 387，错位。修法：把 userItem 纳入图标重排（slot4 → 5/6）。
+//     · 坑2「广场滑到刷新态后，正中聊天点不动」：dump 显示 bar 的**直系**非按钮子视图 ui 都已是 0，
+//       只剩三个按钮 ui=1 —— 却仍点不动 ⇒ **吃触摸的是「深层」子视图**（装饰容器的孙辈），
+//       而 v1.19 的 SSNeutralizeDecor 只关了「直系」一层，够不着深层。
+//       修法：把去交互改成**递归**（关 bar 整棵树里所有非按钮视图的 ui），触摸必然落到按钮；
+//       另补：隐藏位于正中(±30px)的 SOTabAnimatedImageView（发布凸起大图 46×46，位于 0.5W，
+//       刷新态若被 Soul 放出会正好压住被移到正中的「聊天」按钮 ⇒ 点不动）。
+//     · 另加下钻 dump：把每个 UITabBarButton 内部 label/文字 打进日志，定位「聊天文字不见」。
 //
 //  ── v1.19.0：删掉 hitTest 穿透（会误伤）→ 改「装饰去交互」真修点击 + 广场图标按槽位恢复 ──
 //   老板实测 v1.18 的 hitTest:withEvent: 兜底方向错了：它把「落点在某 tab 按钮框内」的触摸
@@ -271,8 +286,9 @@ static const char *kIconOutlets[] = {
     "partyItem_select",  "partyItem_unselect",
     "secondItem_select", "secondItem_unselect", "secondItem_upload",
     "fourthItem_select", "fourthItem_unselect",
+    "userItem",          // 自己头像容器（30×30，原始槽4 = 0.9W）—— v1.19 曾漏掉，导致文字/头像错位
 };
-static const int kIconOutletCount = 9;
+static const int kIconOutletCount = 10;
 
 // _createLottie...:widthScale: 里 center.x = widthScale * 屏宽/5 - 1，widthScale = 槽位 + 0.5。
 static int SSSlotOfCenterX(CGFloat cx, CGFloat unit) {
@@ -339,20 +355,41 @@ static void SSRelayoutTabBarIcons(id bar) {
     }
 }
 
-// 真修点击：SOTabBar 是 UITabBar 子类，点击由原生 UITabBarButton 处理；其余直系子视图
-// （Lottie 图标 / 发布图 / 背景图）都是装饰，本就不需要响应触摸 —— 统一关掉它们的交互，
-// 触摸就自然落到按钮上。不依赖 z-order、不改 frame，也绝不误伤 tab bar 之外的视图。
+// 真修点击：SOTabBar 是 UITabBar 子类，点击由原生 UITabBarButton 处理；其余视图
+// （Lottie 图标 / 发布图 / 背景图 / 各种装饰容器）都是装饰，本就不需要响应触摸。
+//
+// ⚠️ 关键（v1.20 教训）：必须**递归**关闭，只关「直系」一层不够 —— 实测刷新态点不动，
+//    吃触摸的正是「深层」子视图（装饰容器的孙辈）；v1.19 只关直系，够不着它，所以一直没修好。
+static void SSNeutralizeDecorRecursive(UIView *v) {
+    for (UIView *sv in v.subviews) {
+        if (SSIsTabBarButton(sv)) continue;                 // 按钮自身保留可交互
+        if (sv.userInteractionEnabled) sv.userInteractionEnabled = NO;
+        SSNeutralizeDecorRecursive(sv);                     // 继续下钻，关掉深层装饰
+    }
+}
+
 static void SSNeutralizeDecor(id bar) {
     if (!bar || ![bar isKindOfClass:[UIView class]]) return;
     UIView *barV = (UIView *)bar;
     NSArray<UIView *> *btns = SSOrderedTabBarButtons(barV);
     if (btns.count < 3) return;                 // 按钮还没建好 → 先不动，避免误伤
+
+    // ① 隐藏「正中」的发布凸起大图（SOTabAnimatedImageView，46×46，位于 0.5W）：
+    //    它不属于任何 outlet，发布被隐藏时它也必须藏；否则刷新态一旦被 Soul 放出，
+    //    就正好压在「被移到正中的聊天按钮」上 ⇒ 点聊天没反应。
+    CGFloat midX = barV.bounds.size.width / 2.0;
     for (UIView *sv in barV.subviews) {
-        if (SSIsTabBarButton(sv)) continue;
-        if (sv.userInteractionEnabled) sv.userInteractionEnabled = NO;
+        if ([NSStringFromClass([sv class]) containsString:@"SOTabAnimatedImageView"] &&
+            fabs(sv.center.x - midX) < 30.0) {
+            if (!sv.hidden || sv.alpha > 0.01) SSLog(@"hide center publish image view (0.5W)");
+            SSHideView(sv);
+        }
     }
+
+    // ② 递归去交互（含深层），再确保三个可见按钮可交互。
+    SSNeutralizeDecorRecursive(barV);
     for (UIView *b in btns) {
-        if (!b.hidden && b.alpha > 0.01 && !b.userInteractionEnabled) b.userInteractionEnabled = YES;
+        if (!b.hidden && b.alpha > 0.01) b.userInteractionEnabled = YES;
     }
 }
 
@@ -378,6 +415,24 @@ static void SSDumpTabBar(id bar, const char *tag) {
         SSLog(@"dump[%s] outlet %@ = %@ f=%@ hid=%d a=%.2f ui=%d slot=%@", tag, nm,
               NSStringFromClass([v class]), NSStringFromCGRect(v.frame),
               (int)v.hidden, v.alpha, (int)v.userInteractionEnabled, gOutletSlot[nm]);
+    }
+
+    // 下钻 dump：每个 UITabBarButton 的 frame + 内部子视图（含文字 label），
+    // 用来定位「聊天文字不见了 / 文字与图标错位」到底是文字被隐藏还是压根没设。
+    NSArray<UIView *> *btns = SSOrderedTabBarButtons(barV);
+    for (int bi = 0; bi < (int)btns.count; bi++) {
+        UIView *b = btns[bi];
+        SSLog(@"dump[%s] BTN[%d] f=%@ hid=%d a=%.2f ui=%d", tag, bi,
+              NSStringFromCGRect(b.frame), (int)b.hidden, b.alpha, (int)b.userInteractionEnabled);
+        for (int si = 0; si < (int)b.subviews.count; si++) {
+            UIView *sv = b.subviews[si];
+            NSString *txt = nil;
+            if ([sv isKindOfClass:[UILabel class]]) txt = [(UILabel *)sv text];
+            if (!txt) { id t = SSCall0(sv, @"text"); if ([t isKindOfClass:[NSString class]]) txt = t; }
+            SSLog(@"dump[%s]   BTN[%d].sub[%d] %@ txt=%@ f=%@ hid=%d a=%.2f ui=%d", tag, bi, si,
+                  NSStringFromClass([sv class]), txt ?: @"(nil)", NSStringFromCGRect(sv.frame),
+                  (int)sv.hidden, sv.alpha, (int)sv.userInteractionEnabled);
+        }
     }
 }
 
@@ -737,7 +792,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.19.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.20.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d diag=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kDiag);
