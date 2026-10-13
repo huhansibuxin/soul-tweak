@@ -216,6 +216,54 @@ static void SSHideView(id v) {
     view.userInteractionEnabled = NO;
 }
 
+// 彻底屏蔽一个视图：除隐藏外，把「自身 + 整棵子树」的一切交互能力都拆掉
+// （UIControl.enabled / 全部手势识别器 / userInteractionEnabled）。
+//
+// 为什么单纯 hidden 不够（v1.21 实测）：Soul 在「广场→刷新态」之后会用一次异步 layout
+// 把中间的「发布」按钮重新 setHidden:NO；从它复活到我们下一次纠正之间的窗口里，
+// 它仍能被点、能被长按 —— 这正是「中间长按弹出已被屏蔽的发帖」的来源。
+// 把手势 / enabled 也一并拆掉后，即便它复活也不再有交互能力。
+static void SSHardKillView(UIView *v) {
+    if (!v) return;
+    if ([v isKindOfClass:[UIControl class]]) ((UIControl *)v).enabled = NO;
+    for (UIGestureRecognizer *g in v.gestureRecognizers) g.enabled = NO;
+    v.userInteractionEnabled = NO;
+    v.alpha  = 0.0;
+    v.hidden = YES;
+    for (UIView *sv in v.subviews) SSHardKillView(sv);
+}
+
+// ---- 复活守护（事件驱动，零轮询）---------------------------------------------
+// 用 KVO 盯住「发布 / 星球」两个控件的 hidden：一旦被 Soul 改回 NO，立即再硬杀一次。
+// 观察者用单例且永不释放 ⇒ 满足 KVO「观察者 dealloc 前必须移除」的约束（不会崩）；
+// 被观察控件销毁时其观察信息一并失效，也不会有问题。
+@interface SSAntiReviveGuard : NSObject
+@end
+@implementation SSAntiReviveGuard
+- (void)observeValueForKeyPath:(NSString *)kp ofObject:(id)obj
+                        change:(NSDictionary *)ch context:(void *)ctx {
+    if (![obj isKindOfClass:[UIView class]]) return;
+    UIView *v = (UIView *)obj;
+    if (!v.hidden) {                 // 被重新显示 → 立刻再杀（再杀会把 hidden 设回 YES，
+        static int gRevives = 0;     //   下次回调进来 hidden 已 YES，天然不会递归）
+        if (gRevives < 30) { gRevives++; SSLog(@"revive guard: %@ hidden->NO, re-kill", NSStringFromClass([v class])); }
+        SSHardKillView(v);
+    }
+}
+@end
+
+static SSAntiReviveGuard *gReviveGuard = nil;
+static void SSGuardAgainstRevive(UIView *v) {
+    if (!v) return;
+    static const void *kGuardKey = &kGuardKey;
+    if (objc_getAssociatedObject(v, kGuardKey)) return;   // 已守护 → 不重复注册
+    if (!gReviveGuard) gReviveGuard = [SSAntiReviveGuard new];
+    objc_setAssociatedObject(v, kGuardKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [v addObserver:gReviveGuard forKeyPath:@"hidden"
+           options:NSKeyValueObservingOptionNew
+           context:NULL];
+}
+
 static NSString *SSButtonLabelText(UIView *btn) {
     for (UIView *sv in btn.subviews) {
         id t = SSCall0(sv, @"text");
@@ -261,12 +309,14 @@ static void SSApplyTabBarHiding(id bar) {
         if (kHidePlanet) {
             UIView *b = btns[0];
             if (!b.hidden) SSLog(@"hide planet button (idx0)");
-            SSHideView(b);
+            SSHardKillView(b);               // 硬屏蔽：复活也不再有交互能力
+            SSGuardAgainstRevive(b);         // 复活即刻再杀
         }
         if (kHidePublish) {
             UIView *b = btns[2];
             if (!b.hidden) SSLog(@"hide publish button (idx2)");
-            SSHideView(b);
+            SSHardKillView(b);
+            SSGuardAgainstRevive(b);
         }
     } else {
         CGFloat barCenterX = barV.bounds.size.width / 2.0;
@@ -287,8 +337,13 @@ static void SSApplyTabBarHiding(id bar) {
     // 同名 outlet 在别的分支里可能是「广场」图标，盲藏会把广场图标干掉（老板实测：只剩文字）。
     // 图标（哪个藏、哪个挪）一律由 SSRelayoutTabBarIcons 按「原始槽位」决定。
     if (kHidePublish) {
-        SSHideView(SSCall0(bar, @"publishItem"));
-        SSHideView(SSCall0(bar, @"publishImgView"));
+        // publishItem / publishImgView 才是中间「发布」凸起按钮的真身
+        // （dump 里 UITabBarButton[idx2] 是空壳、无子视图）——它同样会被 Soul 异步复活，
+        // 一样硬屏蔽 + 挂复活守护。
+        UIView *pi = (UIView *)SSCall0(bar, @"publishItem");
+        UIView *pv = (UIView *)SSCall0(bar, @"publishImgView");
+        if ([pi isKindOfClass:[UIView class]]) { SSHardKillView(pi); SSGuardAgainstRevive(pi); }
+        if ([pv isKindOfClass:[UIView class]]) { SSHardKillView(pv); SSGuardAgainstRevive(pv); }
     }
 }
 
@@ -375,10 +430,9 @@ static void SSRelayoutTabBarIcons(id bar) {
             case 1: SSMoveIconCenterX(v, W * (1.0 / 6.0)); break;
             case 3: SSMoveIconCenterX(v, W * 0.5);         break;
             case 4: SSMoveIconCenterX(v, W * (5.0 / 6.0)); break;
-            default:   // slot0 星球 / slot2 发布 → 藏
-                if (!v.hidden) v.hidden = YES;
-                if (v.alpha != 0.0) v.alpha = 0.0;
-                v.userInteractionEnabled = NO;
+            default:   // slot0 星球 / slot2 发布 → 彻底屏蔽（含子树交互/手势）
+                SSHardKillView(v);
+                SSGuardAgainstRevive(v);
                 break;
         }
     }
@@ -478,7 +532,44 @@ static void SSDumpTabBar(id bar, const char *tag) {
                   NSStringFromClass([ssv class]), NSStringFromCGRect(ssv.frame),
                   (int)ssv.hidden, ssv.alpha, (int)ssv.userInteractionEnabled);
         }
+        // 诊断：superview 与 window 上挂的手势 —— 「长按弹发帖」若是绑在这两处的长按，
+        // 关子树 userInteractionEnabled 是拦不住的，必须从这里定位。
+        SSLog(@"dump[%s] SUPER.gestures=%lu", tag, (unsigned long)sup.gestureRecognizers.count);
+        for (UIGestureRecognizer *g in sup.gestureRecognizers)
+            SSLog(@"dump[%s]   SUPER.gesture %@ en=%d", tag, NSStringFromClass([g class]), (int)g.enabled);
     }
+    UIWindow *win = barV.window;
+    if (win) {
+        SSLog(@"dump[%s] WINDOW.gestures=%lu", tag, (unsigned long)win.gestureRecognizers.count);
+        for (UIGestureRecognizer *g in win.gestureRecognizers)
+            SSLog(@"dump[%s]   WINDOW.gesture %@ en=%d", tag, NSStringFromClass([g class]), (int)g.enabled);
+    }
+}
+
+// ---- 诊断：点击底栏「中间区」时记录真正被命中的视图链（**只读，绝不改返回值**）----
+// 用来一锤定音回答「中间点不动到底是谁吃了这一下」。
+// 仅 kDiag 时才注册本 hook，正常使用零开销。
+static UIView *(*orig_tabBarHitTest)(id, SEL, CGPoint, UIEvent *);
+static UIView *hook_tabBarHitTest(id self, SEL _cmd, CGPoint p, UIEvent *e) {
+    UIView *hit = orig_tabBarHitTest(self, _cmd, p, e);
+    UIView *barV = (UIView *)self;
+    CGFloat W = barV.bounds.size.width;
+    if (p.y >= 0 && fabs(p.x - W / 2.0) < 70.0) {          // 只看中间区
+        static int gHitDumps = 0;
+        if (gHitDumps < 20) {
+            gHitDumps++;
+            NSMutableString *chain = [NSMutableString string];
+            UIView *v = hit; int d = 0;
+            while (v && d < 6) {
+                [chain appendFormat:@"%@(ui=%d,hid=%d) < ", NSStringFromClass([v class]),
+                 (int)v.userInteractionEnabled, (int)v.hidden];
+                v = v.superview; d++;
+            }
+            SSLog(@"hitTest mid p=(%.0f,%.0f) -> %@ | %@", p.x, p.y,
+                  hit ? NSStringFromClass([hit class]) : @"(nil)", chain);
+        }
+    }
+    return hit;
 }
 
 static void SSRelayoutTabBar(id bar) {
@@ -863,7 +954,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.21.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.22.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d diag=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kDiag);
@@ -881,6 +972,10 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         // 广场「刷新」态入口：把刷新图标挪到广场那格 + 关交互（⚠️第3参必须是 BOOL，见上）
         SSHook(tabBar, @"updateTabbarSquareUploadView:",
                (IMP)&hook_updateSquareUploadView, (IMP *)&orig_updateSquareUploadView);
+
+        // 诊断（仅 diag=1 时注册）：点击中间区时记录命中的视图链，只读不改行为
+        if (kDiag) SSHook(tabBar, @"hitTest:withEvent:",
+                          (IMP)&hook_tabBarHitTest, (IMP *)&orig_tabBarHitTest);
 
         // 「默认落聊天页」：启动期改写 App 的 tab 选择
         SSHook(SSClass(@"NewTabBarController"), @"selectTabWithType:isUpload:withExtension:",

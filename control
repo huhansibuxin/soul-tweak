@@ -1,8 +1,8 @@
 Package: com.huhansibuxin.soulslim
 Name: SoulSlim
-Version: 1.21.0
+Version: 1.22.0
 Architecture: iphoneos-arm64
-Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、收掉未开键盘那一排快捷功能、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.21.0 修两个底栏硬伤（设备日志实锤）：①「自己」文字与头像错位 —— 日志里 userItem（自己头像容器 30×30）从未被记录槽位（slot=(null)），因为它在 _setupTabBarUserItem 里创建、晚于 _setupTabBarLottieItems，而槽位只在后者记一次；于是头像永远留在原始 0.9W=387.5，文字已被挪到 5/6=358.33。现把槽位记录改为「逐步补记」（对尚未记录的 outlet，仅当位置仍接近该槽位原始中心时才记，避免把已挪动的记错），layoutSubviews 每次都补记；另对 userItem 加语义兜底（名字唯一=自己头像容器，固定 slot4→5/6）。②广场滑到刷新态后正中「聊天」点不动 —— dump[refresh] 显示刷新态那一刻按钮位置与文字都还正常，说明坏发生在刷新态之后（Soul 后续仍会改底栏）。现于刷新态后 0.5s / 1.4s 异步再重排纠正两次（异步脱离当前 layout 时序 + 重排内部「位置已对则不改」的收敛判断，不会重蹈 v1.17.1 死循环）；并把 dump 扩展到 bar.superview 子树，查询 tab bar 之外是否有浮层盖住底栏。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，relayout=0 关闭底部重排，diag=0 关日志。单 dylib，TrollFools 注入。
+Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、收掉未开键盘那一排快捷功能、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.22.0 针对「中间聊天点不动 / 长按弹出已屏蔽的发帖 / 聊天文字不见」——设备日志实锤：Soul 会在广场「刷新态」之后用一次异步 layout 把中间「发布」按钮重新显示（日志在 dump[refresh+1.4s] 之后又冒出 hide publish button (idx2)），从它复活到我们下一次纠正之间存在一个窗口，此窗口内它仍可被点、可被长按（正是长按弹出「发帖」的来源）。修复：①把「星球/发布」按钮以及发布真身 publishItem/publishImgView 的隐藏升级为「硬屏蔽」——除 hidden 外一并关掉 userInteractionEnabled、UIControl.enabled 与全部手势识别器，并递归整棵子树，复活后也不再有交互能力；②对这两个控件挂 KVO 复活守护，hidden 一旦被 Soul 改回 NO 即刻再杀（事件驱动、零轮询、无死循环）；③新增只读诊断（diag=1 时）：记录点击底栏中间区真正命中的视图链，以及 bar/superview/window 的手势清单，若仍复现可一锤定音。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，relayout=0 关闭底部重排，diag=0 关日志。单 dylib，TrollFools 注入。
 Maintainer: huhansibuxin
 Author: huhansibuxin
 Section: Tweaks
