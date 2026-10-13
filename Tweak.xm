@@ -1,16 +1,26 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.17.2 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.18.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
-//  ── v1.17.2：修「广场滑到刷新态闪退」+ 快捷功能条层级诊断 ──
-//   闪退根因（日志实证）：pid 15586 会话里 `refresh icon -> square slot` 同一条连刷几百行后
-//   进程被重启 —— 主线程**死循环**被 watchdog 杀掉（无崩溃报告）。
-//   循环成因：v1.17.1 的 updateTabbarSquareUploadView: hook 里既改刷新图标 center、
-//   又跑 SSRelayoutTabBar → 改 frame 触发 layout → Soul 每次 layout 又把图标摆回 0.5W → 我们再改
-//   → 无限循环。**改 frame 必然触发 layout，不能这么干。**
-//   修法：该 hook 里只做一件事 —— `secondItem_upload.userInteractionEnabled = NO`。
-//   改 userInteractionEnabled **不触发 layout**，天然无循环；刷新图标不再吃触摸，
-//   也就不再挡住被挪到正中的「聊天」按钮。位置/外观一律不动。
+//  ── v1.18.0：修正闪退真因（id vs BOOL 签名）+ hitTest 兜底 + 快捷条高度归零 ──
+//   闪退真因（.ips 实锤，不再是猜测）：
+//     v1.17.x 为修「广场滑到刷新态后正中聊天点不动」，hook 了
+//     -[SOTabBar updateTabbarSquareUploadView:]。该方法真实签名第 3 参是 **BOOL**
+//     （- (void)updateTabbarSquareUploadView:(BOOL)x），v1.17.x 却误声明成 (id)。
+//     ARC 会对 `id` 入参做 objc_retain，而调用方传进来的是 BOOL 值 1
+//     ⇒ objc_retain(0x1) ⇒ EXC_BAD_ACCESS 段错误（连崩，无 CrashReporter 之外的表象）。
+//     崩溃栈：objc_retain ← objc_storeStrong ← SoulSlim.dylib hook_updateSquareUploadView。
+//     ⇒ 教训：私有方法第 3 参是标量(BOOL/NSInteger)时，**绝不能写成 id**。
+//   修法：① 该 hook 用**正确的 BOOL 签名**保留 —— 跑完原实现后把刷新图标挪到广场那格
+//          （1/6 最左，老板要求）并禁其触摸；位置只挪一次（守卫），不会与 layout 互相触发。
+//         ② 另加 SOTabBar 的 hitTest:withEvent: 兜底（用 class_addMethod 只加到它自己、
+//            绝不污染 UIView）：触摸若被「非按钮」的装饰子视图命中、但落点在某个可见 tab
+//            按钮框内，就改判给该按钮 ⇒ 任何浮层都抢不走触摸。
+//   反汇编确认：-updateTabbarSquareUploadView: 末尾只做 [secondItem_upload play]（放 Lottie），
+//     **完全不触发 layout**，所以刷新图标只能靠上面这个入口纠正（layout 路径够不着它）。
+//   另：快捷功能条 SAKeyboardTopFuncListView（实测自身有 height==44 的 MASLayoutConstraint）
+//     之前只把 cell 淡出、留了条空白横条 → 本版把它的高度约束 constant 置 0 真正收掉，
+//     并关掉它自身触摸，保证下面的聊天输入框点得动。
 //
 //  ── v1.16.0：底栏图标跟随重排 + 消加载延迟 + 防重建 + 禁用单聊页右滑进空间 ──
 //   1) 底栏「图标位置不对 / 中间聊天点不动」根治：
@@ -372,26 +382,85 @@ static void hook_tabBarPlayAnimation(id self, SEL _cmd, NSInteger appear, NSInte
     SSRelayoutTabBar(self);
 }
 
-// 广场「刷新」态：Soul 走 setSquareTabbarUpdateStatus: → updateTabbarSquareUploadView:，
-// 把刷新图标 secondItem_upload（_setupTabBarLottieItems 里以 widthScale=2.5 创建 → 正中 0.5W，
-// 28×28）setHidden:NO 放出来，正好压住被挪到正中的「聊天」按钮 ⇒ 点聊天没反应。
-// ⚠️ 血泪：这个 hook 里**绝不能改 frame / 调重排**。改了 center 会触发 layout，
-//    而 Soul 每次 layout 又把刷新图标摆回 0.5W，于是「我们改→它摆回→我们再改」无限循环，
-//    主线程被 watchdog 杀掉（无崩溃报告，日志里同一条 refresh 行刷几百遍）。
-//    改 userInteractionEnabled 不触发 layout，天然无循环 —— 这正是我们要的：
-//    只让它「不吃触摸」，位置/外观一律不动，就不会再挡住聊天。
-static BOOL gSquareUploadLogged = NO;
-static void (*orig_updateSquareUploadView)(id, SEL, id);
-static void hook_updateSquareUploadView(id self, SEL _cmd, id x) {
+// 广场「刷新」态入口：把刷新图标 secondItem_upload 挪到广场那格（1/6，最左）并禁它的触摸，
+// 别让它留在正中 0.5W 挡住「聊天」按钮。
+//
+// ⚠️⚠️ 铁律（v1.17.x 三连崩的真因，已由 .ips 实锤）：
+//   本方法真实签名是 - (void)updateTabbarSquareUploadView:(BOOL)x  ← 第 3 参是 BOOL！
+//   v1.17.x 把它误声明成 (id)，ARC 会对 `id` 入参执行 objc_retain，
+//   而调用方传进来的其实是 BOOL 值 1 ⇒ objc_retain(0x1) ⇒ EXC_BAD_ACCESS 立即段错误
+//   （崩溃栈：objc_retain ← objc_storeStrong ← hook_updateSquareUploadView）。
+//   私有方法第 3 参是标量(BOOL/NSInteger)时，**绝不能写成 id**，否则必崩。
+//   位置只挪一次（gSquareIconMoved 守卫），避免任何 layout 交互；图标后续若被重建，
+//   由 SSRelayoutTabBarIcons（挂在 layout 路径上）再纠正。
+static BOOL gSquareIconMoved = NO;
+static void (*orig_updateSquareUploadView)(id, SEL, BOOL);
+static void hook_updateSquareUploadView(id self, SEL _cmd, BOOL x) {
     if (orig_updateSquareUploadView) orig_updateSquareUploadView(self, _cmd, x);
-
+    if (!kRelayoutTabBar || gSquareIconMoved) return;
+    gSquareIconMoved = YES;
     UIView *up = (UIView *)SSCall0(self, @"secondItem_upload");
-    if (up && [up isKindOfClass:[UIView class]] && up.userInteractionEnabled) {
-        up.userInteractionEnabled = NO;   // 只关触摸，不碰 frame（避免 layout 死循环）
-        if (!gSquareUploadLogged) {
-            gSquareUploadLogged = YES;
-            SSLog(@"refresh icon touch disabled (no layout change)");
+    if (up && [up isKindOfClass:[UIView class]]) {
+        CGFloat nx = SSBarWidth(self) / 6.0;
+        CGPoint c = up.center;
+        if (fabs(c.x - nx) > 0.5) { c.x = nx; up.center = c; }
+        up.userInteractionEnabled = NO;
+        SSLog(@"refresh icon -> square slot x=%.1f (correct BOOL signature)", nx);
+    }
+}
+
+#pragma mark - 底部栏：命中判定兜底（根治「刷新态/任何浮层挡住按钮点不动」）
+
+// 刷新态时 Soul 在正中 0.5W 放出刷新图标（Lottie，吃触摸）压住被挪到正中的「聊天」按钮；
+// 而这条路径**不触发 layout**（-updateTabbarSquareUploadView: 只 setHidden: + play，不 layout），
+// 所以靠 layoutSubviews 挪图标救不了。改用最稳的办法：给 SOTabBar 加 hitTest 兜底 ——
+// 触摸若被「非按钮」的装饰子视图命中，但落点其实落在某个可见 tab 按钮框内，就改判给该按钮。
+// 不改任何 frame、不 hook 任何业务方法、不依赖 layout 时序 ⇒ 天然不会循环 / 闪退。
+static IMP gOrigTabBarHitTest = NULL;
+static BOOL gHitTestGuardLogged = NO;
+
+static UIView *hook_tabBarHitTest(id self, SEL _cmd, CGPoint point, UIEvent *event) {
+    UIView *r = nil;
+    if (gOrigTabBarHitTest)
+        r = ((UIView *(*)(id, SEL, CGPoint, UIEvent *))gOrigTabBarHitTest)(self, _cmd, point, event);
+
+    if (!kRelayoutTabBar || ![self isKindOfClass:[UIView class]]) return r;
+    if (r && SSIsTabBarButton((UIView *)r)) return r;      // 已经命中的就是按钮 → 放行
+
+    NSArray<UIView *> *btns = SSOrderedTabBarButtons((UIView *)self);
+    if (btns.count >= 5) {
+        NSInteger ids[3] = { 1, 3, 4 };                    // 广场 / 聊天 / 自己
+        for (int i = 0; i < 3; i++) {
+            UIView *b = btns[ids[i]];
+            if (!b || b.hidden || !b.userInteractionEnabled) continue;
+            if (CGRectContainsPoint(b.frame, point)) {     // 落在按钮框内 → 改判给按钮
+                if (!gHitTestGuardLogged) {
+                    gHitTestGuardLogged = YES;
+                    SSLog(@"hitTest guard: decoration intercepted, redirect to tab button %ld", (long)ids[i]);
+                }
+                return b;
+            }
         }
+    }
+    return r;
+}
+
+static void SSInstallTabBarHitTest(void) {
+    Class c = objc_getClass("SOTabBar");
+    if (!c) return;
+    SEL s = @selector(hitTest:withEvent:);
+    Method m = class_getInstanceMethod(c, s);              // 可能继承自 UIView
+    if (!m) { SSLog(@"hitTest guard: method not found"); return; }
+    const char *types = method_getTypeEncoding(m);
+    IMP superImp = method_getImplementation(m);
+    // 关键：用 class_addMethod 把方法**只加到 SOTabBar 自己身上**（绝不动 UIView），
+    // 这样即便 SOTabBar 原本没有实现 hitTest，也不会污染其它视图。
+    if (class_addMethod(c, s, (IMP)&hook_tabBarHitTest, types)) {
+        gOrigTabBarHitTest = superImp;                     // 原实现 = 父类(UIView)的 hitTest
+        SSLog(@"hitTest guard: installed on SOTabBar (orig=super)");
+    } else {
+        gOrigTabBarHitTest = method_setImplementation(m, (IMP)&hook_tabBarHitTest);
+        SSLog(@"hitTest guard: replaced SOTabBar's own hitTest");
     }
 }
 
@@ -553,41 +622,23 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
     orig_topFuncList_layoutSubviews(self, _cmd);
     if (!kHideTopFunc) return;
     SSFadeTopFuncCells((UIView *)self);
-    static BOOL once = NO;
-    if (!once) {
-        once = YES;
-        SSLog(@"topFunc visual fade applied (布局/高度未改动)");
-        // 一次性把「快捷功能条」的层级/布局方式 dump 出来，判断是约束还是 frame，
-        // 以及它下面/上面的兄弟视图（聊天输入框）是谁 —— 决定「高度归零」的正确改法。
-        UIView *v = (UIView *)self;
-        SSLog(@"topFunc: class=%@ frame=%@ hidden=%d alpha=%.2f",
-              NSStringFromClass([v class]), NSStringFromCGRect(v.frame), v.hidden, v.alpha);
-        SSLog(@"topFunc: super=%@", NSStringFromClass([v.superview class]));
-        UIView *sup = v.superview;
-        if (sup) {
-            SSLog(@"topFunc super frame=%@ %@", NSStringFromCGRect(sup.frame),
-                  sup.translatesAutoresizingMaskIntoConstraints ? @"(frame-based)" : @"(autolayout)");
-            for (UIView *sib in sup.subviews) {
-                SSLog(@"   sib %@ frame=%@ hidden=%d inter=%d",
-                      NSStringFromClass([sib class]), NSStringFromCGRect(sib.frame),
-                      sib.hidden, sib.userInteractionEnabled);
-            }
-            SSLog(@"topFunc grand=%@", NSStringFromClass([sup.superview class]));
-            for (UIView *sib in sup.superview.subviews) {
-                SSLog(@"   gsib %@ frame=%@ hidden=%d",
-                      NSStringFromClass([sib class]), NSStringFromCGRect(sib.frame), sib.hidden);
+
+    // 真正把这条横条收掉：它自身有一个 height==44 的 MASLayoutConstraint（实测），
+    // 之前只淡出 cell、约束还在 ⇒ 留一条空白横条。这里把高度约束 constant 置 0，
+    // 并关掉自身触摸（避免它虽高度 0 仍吃掉下面聊天输入框的触摸）。
+    // 只改约束 constant，不碰 frame；改完触发一次 layout 后 gTopFuncCollapsed 为真即不再动。
+    static BOOL gTopFuncCollapsed = NO;
+    if (!gTopFuncCollapsed) {
+        UIView *tv = (UIView *)self;
+        for (NSLayoutConstraint *c in tv.constraints) {
+            if (c.firstAttribute == NSLayoutAttributeHeight && fabs(c.constant) > 0.5) {
+                gTopFuncCollapsed = YES;
+                SSLog(@"topFunc: collapse height %.1f -> 0 + disable interaction", c.constant);
+                c.constant = 0.0;
+                break;
             }
         }
-        // 自身的高度约束（若有）
-        for (NSLayoutConstraint *c in v.constraints) {
-            if (c.firstAttribute == NSLayoutAttributeHeight)
-                SSLog(@"topFunc self height constraint: %@ (const=%.1f)", c, c.constant);
-        }
-        for (NSLayoutConstraint *c in sup.constraints) {
-            if ((c.firstItem == v || c.secondItem == v) &&
-                (c.firstAttribute == NSLayoutAttributeHeight || c.secondAttribute == NSLayoutAttributeHeight))
-                SSLog(@"topFunc super height constraint: %@ (const=%.1f)", c, c.constant);
-        }
+        tv.userInteractionEnabled = NO;
     }
 }
 
@@ -625,7 +676,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.17.2 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.18.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d diag=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kDiag);
@@ -640,8 +691,12 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(tabBar, @"playAnimationAppearIndex:disappearIndex:",
                (IMP)&hook_tabBarPlayAnimation, (IMP *)&orig_tabBarPlayAnimation);
 
-        // 广场「刷新」态：把刷新图标挪到广场那格并禁触摸，别压住正中的聊天按钮
-        SSHook(tabBar, @"updateTabbarSquareUploadView:", (IMP)&hook_updateSquareUploadView, (IMP *)&orig_updateSquareUploadView);
+        // 广场「刷新」态入口：把刷新图标挪到广场那格 + 禁其触摸（⚠️第3参必须是 BOOL，见上）
+        SSHook(tabBar, @"updateTabbarSquareUploadView:",
+               (IMP)&hook_updateSquareUploadView, (IMP *)&orig_updateSquareUploadView);
+
+        // 命中判定兜底：根治「刷新态/任何浮层挡住后被挪到正中的按钮点不动」
+        SSInstallTabBarHitTest();
 
         // 「默认落聊天页」：启动期改写 App 的 tab 选择
         SSHook(SSClass(@"NewTabBarController"), @"selectTabWithType:isUpload:withExtension:",

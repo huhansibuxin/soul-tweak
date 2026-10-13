@@ -1,8 +1,8 @@
 Package: com.huhansibuxin.soulslim
 Name: SoulSlim
-Version: 1.17.2
+Version: 1.18.0
 Architecture: iphoneos-arm64
-Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、隐藏未开键盘那一排快捷功能（仅视觉）、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.17.2 修「广场滑到刷新态闪退」：日志实测刷新态日志同一条刷几百行后进程被杀 —— 主线程死循环被 watchdog 干掉（无崩溃报告）。成因是 v1.17.1 的刷新态 hook 既改图标 center 又跑重排，改 frame 触发 layout、Soul 每次 layout 又摆回原位，形成无限循环。现该 hook 只做一件事：把刷新图标 secondItem_upload 的 userInteractionEnabled 设为 NO（改此项不触发 layout，天然无循环），刷新图标不再吃触摸、也就不挡正中的聊天按钮，位置外观一律不动。另加：快捷功能条（礼物那条）层级一次性 dump，用于判断约束/frame 布局以便「高度归零且聊天框可点」。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，topfunc=0 关闭快捷条淡出。单 dylib，TrollFools 注入。
+Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、收掉未开键盘那一排快捷功能、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.18.0 修正「广场滑到刷新态即闪退」的真因：v1.17.x hook -[SOTabBar updateTabbarSquareUploadView:] 时把第 3 个参数（真实类型 BOOL）误写成 id，ARC 对 id 入参做 objc_retain、而传入的是 BOOL 值 1，导致 objc_retain(0x1) 段错误（.ips 实锤：objc_retain ← objc_storeStrong ← hook_updateSquareUploadView）。现用正确 BOOL 签名保留该 hook：把刷新图标挪到广场那格(1/6 最左)并禁其触摸；并加 SOTabBar 的 hitTest:withEvent: 兜底（class_addMethod 只加到它自己、不污染 UIView），触摸被装饰子视图吃掉但落点在可见 tab 按钮框内时改判给按钮，刷新图标/任何浮层都抢不走触摸。另把快捷功能条 SAKeyboardTopFuncListView 的 height 约束 constant 置 0 并关其触摸（此前只淡出 cell 留空白条），保证聊天输入框点得动。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，topfunc=0 关闭快捷条处理。单 dylib，TrollFools 注入。
 Maintainer: huhansibuxin
 Author: huhansibuxin
 Section: Tweaks
