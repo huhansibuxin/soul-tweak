@@ -1,6 +1,18 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.10.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.11.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ───── v1.11.0：不加载广场、直接落聊天页（启动窗内劫持 App 自己的 tab 选择）─────
+//  v1.10.0 用「延迟 2s 再切」会先看到广场、再跳一下到聊天。要的是「完全不出现广场」。
+//  做法：在 -[NewTabBarController viewDidLoad] 时打开一个 2.5s 的「劫持窗」，
+//  窗口内把 App 自己的任何一次 tab 选择改写成聊天页：
+//      -[UITabBarController setSelectedIndex:]                     （裸设也拦）
+//      -[NewTabBarController selectTabWithType:isUpload:withExtension:]
+//  => App 第一次决定落哪个 tab 时就已经是聊天页，首帧即聊天，无跳变。
+//  窗口关闭后若仍不在聊天页，再用正规入口补切一次（兜底）。
+//  另修：底部按钮改用「序号」定位（0 星球 / 1 广场 / 2 发布 / 3 聊天 / 4 自己）——
+//  原来按 label 文本匹配，双击广场刷新时 App 会把该 tab 文案临时改成「刷新」，
+//  匹配不到就不重排，于是那个按钮跑位。序号法不受文案变化影响。
 //
 //  ─────────── v1.10.0：重新实现「默认进聊天页」——改走 App 自己的正规入口 ──────────
 //  v1.9.0 已证明：裸改 UITabBarController.selectedIndex 会把聊天页横向分页容器
@@ -157,27 +169,53 @@ static CGFloat SSBarWidth(id bar) {
     return (w > 0) ? w : 430.0;
 }
 
+#pragma mark - 底部 tab 按钮定位（按「序号」，不按 label 文本）
+
+// 真实顺序（UITabBarButton 在 subviews 中的出现顺序 = tab 顺序）：
+//   [0] 星球   [1] 广场   [2] 发布(中间凸起)   [3] 聊天   [4] 自己
+// 用序号而非 label 文本：双击广场刷新时 App 会把该 tab 文案临时改成「刷新」，
+// 文本匹配会失效导致按钮跑位；序号不受文案变化影响。
+static NSArray<UIView *> *SSOrderedTabBarButtons(UIView *barV) {
+    NSMutableArray<UIView *> *a = [NSMutableArray array];
+    for (UIView *sv in barV.subviews) {
+        if (SSIsTabBarButton(sv)) [a addObject:sv];
+    }
+    return a;
+}
+
 #pragma mark - 底部栏：隐藏星球 / 发布
 
 static void SSApplyTabBarHiding(id bar) {
     if (!bar || ![bar isKindOfClass:[UIView class]]) return;
     UIView *barV = (UIView *)bar;
-    CGFloat barCenterX = barV.bounds.size.width / 2.0;
+    NSArray<UIView *> *btns = SSOrderedTabBarButtons(barV);
 
-    for (UIView *sv in barV.subviews) {
-        if (!SSIsTabBarButton(sv)) continue;
-        NSString *lab = SSButtonLabelText(sv);
-
-        if (kHidePlanet && lab && [lab isEqualToString:@"星球"]) {
-            if (!sv.hidden) SSLog(@"hide planet button (星球)");
-            SSHideView(sv);
-            continue;
+    if (btns.count >= 5) {
+        // 序号定位（稳）
+        if (kHidePlanet) {
+            UIView *b = btns[0];
+            if (!b.hidden) SSLog(@"hide planet button (idx0)");
+            SSHideView(b);
         }
-        if (kHidePublish && (lab == nil || lab.length == 0) &&
-            fabs(sv.center.x - barCenterX) < 60.0) {
-            if (!sv.hidden) SSLog(@"hide publish/center button");
-            SSHideView(sv);
-            continue;
+        if (kHidePublish) {
+            UIView *b = btns[2];
+            if (!b.hidden) SSLog(@"hide publish button (idx2)");
+            SSHideView(b);
+        }
+    } else {
+        // 兜底：文本 / 位置匹配
+        CGFloat barCenterX = barV.bounds.size.width / 2.0;
+        for (UIView *sv in btns) {
+            NSString *lab = SSButtonLabelText(sv);
+            if (kHidePlanet && lab && ([lab isEqualToString:@"星球"] || [lab isEqualToString:@"刷新"])) {
+                if (!sv.hidden) SSLog(@"hide planet button (text %@)", lab);
+                SSHideView(sv); continue;
+            }
+            if (kHidePublish && (lab == nil || lab.length == 0) &&
+                fabs(sv.center.x - barCenterX) < 60.0) {
+                if (!sv.hidden) SSLog(@"hide publish/center button (text)");
+                SSHideView(sv); continue;
+            }
         }
     }
 
@@ -197,22 +235,38 @@ static void SSRelayoutTabBar(id bar) {
     if (!kRelayoutTabBar || ![bar isKindOfClass:[UIView class]]) return;
     UIView *barV = (UIView *)bar;
     CGFloat W = SSBarWidth(bar);
+    NSArray<UIView *> *btns = SSOrderedTabBarButtons(barV);
 
-    NSString *titles[3] = { @"广场", @"聊天", @"自己" };
     CGFloat   target[3] = { W * (1.0 / 6.0), W * 0.5, W * (5.0 / 6.0) };
+    NSInteger idxMap[3] = { 1, 3, 4 };            // 广场 / 聊天 / 自己
+    NSString *names[3]  = { @"广场", @"聊天", @"自己" };
 
-    for (UIView *sv in barV.subviews) {
-        if (!SSIsTabBarButton(sv)) continue;
-        NSString *lab = SSButtonLabelText(sv);
-        if (!lab.length) continue;
+    if (btns.count >= 5) {
+        // 序号定位（不受「广场 -> 刷新」文案变化影响）
         for (int i = 0; i < 3; i++) {
-            if (![lab isEqualToString:titles[i]]) continue;
+            UIView *sv = btns[idxMap[i]];
             CGRect f = sv.frame;
             CGFloat newX = target[i] - f.size.width / 2.0;
             if (fabs(f.origin.x - newX) > 0.5) {
                 f.origin.x = newX;
                 sv.frame = f;
-                SSLog(@"relayout button %@ -> center %.1f", lab, target[i]);
+                SSLog(@"relayout btn idx%ld(%@) -> center %.1f", (long)idxMap[i], names[i], target[i]);
+            }
+        }
+    } else {
+        // 兜底：文本匹配
+        for (UIView *sv in btns) {
+            NSString *lab = SSButtonLabelText(sv);
+            if (!lab.length) continue;
+            for (int i = 0; i < 3; i++) {
+                if (![lab isEqualToString:names[i]]) continue;
+                CGRect f = sv.frame;
+                CGFloat newX = target[i] - f.size.width / 2.0;
+                if (fabs(f.origin.x - newX) > 0.5) {
+                    f.origin.x = newX;
+                    sv.frame = f;
+                    SSLog(@"relayout btn %@ -> center %.1f (text)", lab, target[i]);
+                }
             }
         }
     }
@@ -230,7 +284,7 @@ static void SSRelayoutTabBar(id bar) {
             CGFloat cur = ((UIView *)iv).center.x;
             if (fabs(cur - target[i]) > 0.5) {
                 SSMoveCenterX(iv, target[i]);
-                SSLog(@"relayout icon %@ -> center %.1f", titles[i], target[i]);
+                SSLog(@"relayout icon %@ -> center %.1f", names[i], target[i]);
             }
         }
     }
@@ -313,7 +367,49 @@ static void SSLogTabVCs(id ctrl) {
 
 // ★ 走 App 自己的切 tab 入口（不要裸设 selectedIndex）
 // 由 -[NewTabBarController tabIndex:] 反汇编确认：type 4 -> index 3 = 聊天
-static BOOL gDidDefaultChat = NO;
+static NSInteger const SSChatTabIndex = 3;   // 聊天在 tab 中的序号
+static NSInteger const SSChatTabType  = 4;   // App 内部 type 枚举：4 = 聊天
+
+// ---- 启动窗「劫持」：让 App 第一次决定落哪个 tab 时就已经是聊天页 ----
+// 这样首帧即聊天，不会先亮一下广场再跳（v1.10.0 延迟切的问题）。
+static BOOL gHijackOn = NO;
+
+static void SSHijackClose(void) {
+    if (!gHijackOn) return;
+    gHijackOn = NO;
+    SSLog(@"default_chat: hijack window CLOSED");
+}
+static void SSHijackOpen(void) {
+    if (!kDefaultToChat || gHijackOn) return;
+    gHijackOn = YES;
+    SSLog(@"default_chat: hijack window OPEN (2.5s)");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SSHijackClose();
+    });
+}
+
+// 拦 App 的裸设：-[UITabBarController setSelectedIndex:]（仅对本 App 的 tab 控制器生效）
+static void (*orig_setSelectedIndex)(id, SEL, NSInteger);
+static void hook_setSelectedIndex(id self, SEL _cmd, NSInteger idx) {
+    if (kDefaultToChat && gHijackOn && idx != SSChatTabIndex &&
+        [self isKindOfClass:NSClassFromString(@"NewTabBarController")]) {
+        SSLog(@"hijack setSelectedIndex %ld -> %ld", (long)idx, (long)SSChatTabIndex);
+        orig_setSelectedIndex(self, _cmd, SSChatTabIndex);
+        return;
+    }
+    orig_setSelectedIndex(self, _cmd, idx);
+}
+
+// 拦 App 的正规入口：-[NewTabBarController selectTabWithType:isUpload:withExtension:]
+static void (*orig_hijackSelTab)(id, SEL, NSInteger, BOOL, id);
+static void hook_hijackSelTab(id self, SEL _cmd, NSInteger type, BOOL up, id ext) {
+    if (kDefaultToChat && gHijackOn && type != SSChatTabType) {
+        SSLog(@"hijack selectTabWithType %ld -> %ld", (long)type, (long)SSChatTabType);
+        orig_hijackSelTab(self, _cmd, SSChatTabType, up, ext);
+        return;
+    }
+    orig_hijackSelTab(self, _cmd, type, up, ext);
+}
 
 static void SSSelectChatTab(id ctrl) {
     if (!kDefaultToChat) return;
@@ -328,23 +424,31 @@ static void SSSelectChatTab(id ctrl) {
     ((void (*)(id, SEL, NSInteger, BOOL, id))objc_msgSend)(ctrl, s, 4, NO, nil);
 }
 
+static void (*orig_tabCtrlViewDidLoad)(id, SEL);
+static void hook_tabCtrlViewDidLoad(id self, SEL _cmd) {
+    // 先开窗，再跑原逻辑 —— App 可能在 viewDidLoad 内部就设第一个 tab
+    SSHijackOpen();
+    orig_tabCtrlViewDidLoad(self, _cmd);
+    SSLogTabVCs(self);
+}
+
 static void (*orig_tabCtrlViewDidAppear)(id, SEL, BOOL);
 static void hook_tabCtrlViewDidAppear(id self, SEL _cmd, BOOL animated) {
     orig_tabCtrlViewDidAppear(self, _cmd, animated);
     SSLogTabVCs(self);
 
-    // ★ v1.10.0：重新实现「默认进聊天页」，但改走 App 自己的正规入口
-    //   -[NewTabBarController selectTabWithType:isUpload:withExtension:]（type 4 = 聊天）。
-    //   v1.7/v1.8 裸改 selectedIndex 会把聊天页横向分页容器搞坏，已弃用。
-    //   延迟到 App 稳定后再切；切后 1.5s 复查一次（App 后段可能把 tab 拨回广场）。
+    // ★ v1.11.0：不再「延迟切换」，靠 viewDidLoad 打开的劫持窗 —— App 第一次决定
+    //   落哪个 tab 时就被改写成聊天页，首帧即聊天，不会先亮广场再跳。
+    //   这里只兜底：劫持窗关闭后若仍不在聊天页，用正规入口补切一次。
     __block id c = self;
-    if (kDefaultToChat && !gDidDefaultChat) {
-        gDidDefaultChat = YES;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            SSSelectChatTab(c);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    if (kDefaultToChat) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            SSHijackClose();
+            UITabBarController *tc = (UITabBarController *)c;
+            if ([tc isKindOfClass:[UITabBarController class]] && tc.selectedIndex != SSChatTabIndex) {
+                SSLog(@"default_chat: fallback -> chat (cur=%ld)", (long)tc.selectedIndex);
                 SSSelectChatTab(c);
-            });
+            }
         });
     }
 
@@ -462,7 +566,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.10.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.11.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d diag=%d | aigc_get=%d aigc_set=%d aigc_hide=%d aigc_action=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kDiag,
@@ -472,10 +576,17 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(tabBar, @"_setupTabBarLottieItems", (IMP)&hook_setupTabBarLottieItems, (IMP *)&orig_setupTabBarLottieItems);
         SSHook(tabBar, @"layoutSubviews",          (IMP)&hook_tabBarLayoutSubviews,     (IMP *)&orig_tabBarLayoutSubviews);
 
+        SSHook(SSClass(@"NewTabBarController"), @"viewDidLoad",
+               (IMP)&hook_tabCtrlViewDidLoad, (IMP *)&orig_tabCtrlViewDidLoad);
         SSHook(SSClass(@"NewTabBarController"), @"viewDidAppear:",
                (IMP)&hook_tabCtrlViewDidAppear, (IMP *)&orig_tabCtrlViewDidAppear);
         SSHook(SSClass(@"NewTabBarController"), @"tabBarController:didSelectViewController:",
                (IMP)&hook_tabCtrlDidSelectVC, (IMP *)&orig_tabCtrlDidSelectVC);
+        // 启动窗内劫持：让 App 第一次落 tab 时就是聊天页（无跳变）
+        SSHook(SSClass(@"NewTabBarController"), @"selectTabWithType:isUpload:withExtension:",
+               (IMP)&hook_hijackSelTab, (IMP *)&orig_hijackSelTab);
+        SSHook(SSClass(@"UITabBarController"), @"setSelectedIndex:",
+               (IMP)&hook_setSelectedIndex, (IMP *)&orig_setSelectedIndex);
 
         Class inputBar = SSClass(@"SOInputBar");
         SSHook(inputBar, @"setShowAIGCChatTopicBtn:", (IMP)&hook_setShowAIGCChatTopicBtn, (IMP *)&orig_setShowAIGCChatTopicBtn);
