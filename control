@@ -1,8 +1,8 @@
 Package: com.huhansi.soulslim
 Name: SoulSlim
-Version: 1.27.0
+Version: 1.28.0
 Architecture: iphoneos-arm64
-Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、收掉未开键盘那一排快捷功能、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.27.0 修复「广场滑到刷新态后聊天文字消失」并清理死代码、降低主线程开销。v1.26 日志实锤：三格重排全部正确、聊天 label 从 refresh 到 +3s 一直正常（txt=聊天 hid=0 a=1.00），但 [refresh+3s] dump 之后又冒出一次 hide publish button ⇒ Soul 在 3 秒后仍在动底栏。真凶：中间 SOTabAnimatedImageView（46x46，压在 0.5W，覆盖 y=-4~42，与聊天文字 y=34~47 重叠）此前只被「一次性隐藏」、没挂复活守护 ⇒ Soul 晚一点把它再放出就盖住聊天文字。修法：中间 SOTabAnimatedImageView 升级为 SSHardKillView + SSGuardAgainstRevive（硬屏蔽 + KVO 复活守护），一被显示即刻再杀；刷新态后的异步纠正点由 0.5/1.4/3/6s 四次精简为 0.6s/3s 两次。清理：删除整套从未触发的 KVO 位置守护 SSFrameGuard/SSGuardFrame（v1.24 日志证明 frame guard 一次没打印，纯属给多个视图白挂 KVO 观察者的开销）；SSNeutralizeDecorRecursive 增加 hidden 子树跳过以减少每次 layout 的整树递归。保留 v1.26 手势收窄（仅中间格切 tab）+ 删除 hitTest 夺回、v1.23 掐长按手势、v1.22 硬屏蔽 + 复活守护。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，relayout=0 关闭底部重排，diag=0 关日志。单 dylib，TrollFools 注入。
+Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、收掉未开键盘那一排快捷功能、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.28.0 为「干净版」：功能已全部正常（三格各就各位、中间可点、不穿透、长按不弹发帖、右滑进空间已禁），据「删掉没命中的探针与冗余」要求做清理——删除 hitTest:withEvent: 诊断 hook（v1.26 后已无功能、却把每次触摸热路径 hook 一遍只打印）、删除整套层级 dump SSDumpTabBar 及全部调用点与计数器、删除因 hitTest 移除而失效的 SSFindChatButton/SSChatButton/gChatBtn、删除已无用的 kDiag 开关、精简每次点击都打的 [tap] 噪声日志；并新增「聊天文字保持可见」KVO 守护（聊天 label 被隐藏时即刻拨回，修「广场刷到刷新位后聊天两字消失」）。保留：主动切 tab（tap 手势 + delegate 仅中间格）、掐长按手势、硬屏蔽 + KVO 复活守护。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，relayout=0 关闭底部重排。单 dylib，TrollFools 注入。
 Maintainer: huhansi
 Author: huhansi
 Section: Tweaks
