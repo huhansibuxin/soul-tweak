@@ -1,6 +1,22 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.25.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.26.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.26.0：手势收窄到「中间格」+ 删除 hitTest 夺回 —— 根治「三格全点不动 / 穿透」──
+//    v1.25.0 设备日志实锤：`[tap] MID hit` + `switch to CHAT tab` 大量打印，且落点
+//    (134,14)/(137,7)/(141,9)（广场侧）与 (235,33)/(287,21)（自己侧）**全被判成 MID**
+//    ⇒ 中间判定 0.20W（±86pt）太宽，把左右两格一起吞进「中间」；又因 tap 手势挂在整个
+//    bar 且 cancelsTouchesInView=YES ⇒ 左右两格触摸被一并取消、还都去切了聊天
+//    ⇒ 老板实机「点哪都点不动（全穿到聊天）」。
+//    修法：
+//      · 抽 `SSIsMidZone()`：**只覆盖中间格**（±0.115W，屏宽 428 时 ≈165~263，
+//        对齐聊天按钮 {174,1,82,48}）；左右两格彻底不在判定内。
+//      · 给 tap 手势加 delegate `gestureRecognizerShouldBegin:`：只在中间格返回 YES；
+//        左右两格返回 NO ⇒ 手势根本不启动 ⇒ 触摸原样交给系统原生按钮 ⇒ 广场/自己能点。
+//      · **删除 hitTest 夺回分支**：v1.24 已证明「把命中还给按钮」对原生选中无用，
+//        却是「穿透」的纯副作用来源（点别处也被改道）⇒ 中间格改由 tap 手势切 tab，
+//        hitTest 只保留只读诊断。
+//    保留：v1.24 位置守护、v1.23 掐长按手势、v1.22 硬屏蔽 + 复活守护。
 //
 //  ── v1.25.0：改为「主动切 tab」—— 根治「中间聊天按钮点不动 / 穿透」──
 //    v1.24 设备日志实锤三条（推翻了前几版的两个假设）：
@@ -447,6 +463,19 @@ static void SSKillBarLongPress(UIView *barV) {
 // 做法：给 bar 装一个 tap 手势（手势识别器不看 hitTest 返回值、Soul 也拦不住），
 // 落点在中间区就直接调用 App 自己的切 tab API（NewTabBarController 的
 // selectTabWithType:isUpload:withExtension:，type 4 = 聊天）。
+// 中间区判定：**只覆盖「聊天」那一格**（±0.115W，屏宽 428 时 ≈ 165~263，
+// 与聊天按钮 {174,1,82,48} 对齐）。⚠️ 绝不能放宽到 0.20W —— 那会把左（广场）
+// 右（自己）两格一起吞进「中间」，配合手势 cancelsTouchesInView 会让点哪都切聊天
+// （v1.25.0 的 bug：三格全点不动）。左右两格必须完全放行给系统原生按钮。
+static BOOL SSIsMidZone(UIView *barV, CGPoint p) {
+    if (!barV) return NO;
+    CGFloat W = barV.bounds.size.width, H = barV.bounds.size.height;
+    if (W <= 1.0) return NO;
+    if (fabs(p.x - W / 2.0) > W * 0.115) return NO;   // 横向：仅中间格
+    if (p.y < -24.0 || p.y > H + 8.0) return NO;      // 纵向：底栏范围（含上方小幅凸起）
+    return YES;
+}
+
 static void SSSwitchToChatTab(UIView *barV) {
     SEL sel = NSSelectorFromString(@"selectTabWithType:isUpload:withExtension:");
     id tvc = SSCall0(barV, @"tabbarViewController");      // SOTabBar 自带该指针
@@ -468,16 +497,23 @@ static void SSSwitchToChatTab(UIView *barV) {
     }
 }
 
-@interface SSTabBarTapHandler : NSObject
+@interface SSTabBarTapHandler : NSObject <UIGestureRecognizerDelegate>
 @end
 @implementation SSTabBarTapHandler
+// ⚠️ 关键：手势只在**中间格**识别。左右两格（广场/自己）返回 NO ⇒ 手势根本不
+//    启动 ⇒ 触摸原样交给系统原生按钮 ⇒ 广场/自己能点。
+//    （v1.25.0 的 bug：没有这个方法，手势整个 bar 都识别 + cancelsTouchesInView=YES，
+//     于是左右两格的触摸被一起吞掉、还都去切了聊天 ⇒「点哪都点不动、还全穿到聊天」。）
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    UIView *bar = g.view;
+    if (!bar) return NO;
+    return SSIsMidZone(bar, [g locationInView:bar]);
+}
 - (void)onTap:(UITapGestureRecognizer *)g {
     UIView *bar = g.view;
     if (!bar) return;
-    CGFloat W = bar.bounds.size.width;
-    if (W <= 1.0) return;
     CGPoint p = [g locationInView:bar];
-    if (fabs(p.x - W / 2.0) <= W * 0.20) {          // 中间区（含凸起，y 不设限）
+    if (SSIsMidZone(bar, p)) {
         SSLog(@"[tap] MID hit at (%.0f,%.0f)", p.x, p.y);
         SSSwitchToChatTab(bar);
     }
@@ -493,8 +529,9 @@ static void SSInstallTapGesture(UIView *barV) {
     if (!h) h = [SSTabBarTapHandler new];
     UITapGestureRecognizer *tap =
         [[UITapGestureRecognizer alloc] initWithTarget:h action:@selector(onTap:)];
-    tap.cancelsTouchesInView = YES;   // 中间区点击由我们接管 ⇒ 取消按钮/Soul 自己的中间逻辑，
-                                      // 保证最终结果是「切到聊天」而不是被 Soul 抢去当「发布」
+    tap.delegate = h;                 // ⚠️ 只在中间格识别（见 gestureRecognizerShouldBegin:），
+                                      //    左右两格放行给系统原生按钮
+    tap.cancelsTouchesInView = YES;   // 仅对中间格生效：由我们接管中间点击 ⇒ 切到聊天
     tap.delaysTouchesEnded   = NO;
     [barV addGestureRecognizer:tap];
     SSLog(@"install tap gesture on tab bar (主动切聊天)");
@@ -764,34 +801,20 @@ static UIView *hook_tabBarHitTest(id self, SEL _cmd, CGPoint p, UIEvent *e) {
     CGFloat W = barV.bounds.size.width;
     CGFloat H = barV.bounds.size.height;
 
-    // ---- 命中夺回（真正的修复，改为**几何判定**，不依赖按钮当前 frame）----
-    // Soul 把中间区（原凸起「发布」按钮处）的命中直接交给 SOTabBar 自身（v1.22 日志实锤
-    // hitTest 返回 SOTabBar / nil，而不是聊天按钮）⇒ 点击落 bar 不切 tab（聊天点不动）、
-    // 长按落 bar 触发发帖。这里把**中间区**的命中无条件还给聊天按钮。
-    // ⚠️ 用几何（|x-0.5W| 判定）而非 CGRectContainsPoint(chat.frame)：因为 Soul 会把按钮
-    //    挪走，缓存的 frame 可能已过期；几何判定与按钮当前位置无关，永远有效。
-    // ⚠️ 与曾被否决的「返回 nil 穿透」方向相反：这里只夺回中间区，其它区域原样返回。
-    BOOL inMid = (W > 1.0 && p.y >= -30.0 && p.y <= H + 30.0 &&
-                  fabs(p.x - W / 2.0) <= W * 0.20);
-    if (inMid && kRelayoutTabBar) {
-        UIView *chat = SSChatButton(barV);
+    // ---- 已移除「命中夺回」（v1.26.0）----
+    // v1.24 设备日志实锤：把中间区命中还给聊天按钮后，实机**依然点不动**
+    // （原生 UITabBar 的选中根本不看 hitTest 返回哪个按钮）；且用户反馈「穿透」——
+    // 夺回是纯副作用来源（点别处也被改道）。中间格现在改由 tap 手势主动切 tab，
+    // 此处**不再干预**，只做只读诊断，彻底消除穿透。
+    if (kDiag && SSIsMidZone(barV, p)) {
         static int gMidDumps = 0;
         if (gMidDumps < 40) { gMidDumps++;
-            SSLog(@"hitTest MID p=(%.0f,%.0f) bar=%.0fx%.0f hit=%@ chat=%@ cf=%@ ctr=%d",
+            UIView *chat = SSChatButton(barV);
+            SSLog(@"hitTest MID p=(%.0f,%.0f) bar=%.0fx%.0f hit=%@ chat=%@",
                   p.x, p.y, W, H,
                   hit ? NSStringFromClass([hit class]) : @"(nil)",
-                  chat ? NSStringFromClass([chat class]) : @"(nil)",
-                  chat ? NSStringFromCGRect(chat.frame) : @"-",
-                  chat ? (int)CGRectContainsPoint(chat.frame, p) : -1);
+                  chat ? NSStringFromClass([chat class]) : @"(nil)");
         }
-        if (chat) {
-            chat.userInteractionEnabled = YES;             // 保险：确保可交互
-            static int gTakeBack = 0;
-            if (gTakeBack < 40) { gTakeBack++;
-                SSLog(@"hitTest TAKE-BACK mid -> chat(%@)", NSStringFromClass([chat class])); }
-            return chat;
-        }
-        return barV;    // 极端兜底：找不到按钮也**绝不返回 nil**（返回 nil 会穿透到内容层）
     }
 
     // 非中间区：仅诊断记录（看「点别处会不会返回 nil 造成穿透」），不改返回值。
@@ -1217,7 +1240,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.25.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.26.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d diag=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kDiag);
