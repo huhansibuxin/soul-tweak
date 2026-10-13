@@ -1,6 +1,22 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.7.0  (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.8.0  (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ─────────────── v1.8.0 实机定位 & 修复「聊天记录消失」真根因 ───────────────
+//  设备实测：聊天数据一直都在（Documents/SOIMDB/Souler_<uid>.db 7.5MB，启动时仍在写），
+//  不是数据被删，而是 UI 被"隐藏"。
+//  导出聊天页视图树后看到：
+//      SoulChatList.SOChatTabHScrollView  content={860,761}  offset={430,0}
+//        UIView f={{430,0},{430,761}}      ← 空的第 2 页（无任何 cell）
+//  聊天页是个横向分页容器，被"提前硬切"后 contentOffset 停在半宽(≈430)的空页。
+//  元凶 = default_chat：v1.7 及以前在 NewTabBarController.viewDidAppear: 里当场
+//  设 selectedIndex=聊天页，此刻 App 启动流程未完成 + App 之后又把 tab 改回广场，
+//  两方竞争把聊天页分页 offset 顶歪。
+//  （此前把锅推给 aigc 是误判：每次二分 dump 里 default_chat 都恰好是 1，从未单独关过。）
+//
+//  修复：default_chat 改为「延迟 2.2s 到 App 稳定后再切」+「分页 offset 兜底复位」
+//        + 「短暂守夜(共5拍)」防止 App 启动后段把 tab 改回广场。
+//  同时把 aigc 恢复为完整功能（aigc_get 缺省恢复为 1）—— 已证清白。
 //
 //  ─────────────────── v1.6.0 远程二分（SSH killall+uiopen+cfg）实测结论 ─────────
 //  依次关掉各功能、逐项回归「聊天记录是否还在」，得到：
@@ -68,7 +84,7 @@ static BOOL kVerboseLog     = YES;
 static BOOL kDiag           = YES;
 
 // aigc 子开关（v1.7.0，用于精确定位是哪一句干掉聊天记录）
-static BOOL kAigcGet        = NO;   // 覆盖 getter showAIGCChatTopicBtn -> NO（头号嫌疑）
+static BOOL kAigcGet        = YES;  // 覆盖 getter showAIGCChatTopicBtn -> NO（已证与聊天记录无关，恢复）
 static BOOL kAigcSet        = YES;  // 强制 setter 参数为 NO
 static BOOL kAigcHide       = YES;  // 隐藏 AIGCChatTopicButton 视图
 static BOOL kAigcAction     = YES;  // 拦截点击
@@ -294,12 +310,8 @@ static void SSLogTabVCs(id ctrl) {
           NSStringFromClass([tc.selectedViewController class]));
 }
 
-static void SSForceDefaultTab(id ctrl) {
-    static int attempts = 0;
-    if (!kDefaultToChat || attempts >= 3) return;
-    if (![ctrl isKindOfClass:[UITabBarController class]]) return;
-    attempts++;
-    UITabBarController *tc = (UITabBarController *)ctrl;
+// 找"聊天"tab 的索引
+static NSInteger SSFindChatTabIndex(UITabBarController *tc) {
     NSArray *items = tc.tabBar.items;
     NSInteger idx = NSNotFound;
     NSMutableString *titles = [NSMutableString string];
@@ -308,7 +320,7 @@ static void SSForceDefaultTab(id ctrl) {
         [titles appendFormat:@"[%ld]%@ ", (long)i, it.title ?: @"(nil)"];
         if (it.title && [it.title containsString:@"聊天"]) idx = i;
     }
-    if (attempts == 1) SSLog(@"tab items: %@ (selected=%ld)", titles, (long)tc.selectedIndex);
+    SSLog(@"tab items: %@ (selected=%ld)", titles, (long)tc.selectedIndex);
     if (idx == NSNotFound) {
         NSArray *vcs = tc.viewControllers;
         for (NSInteger i = 0; i < (NSInteger)vcs.count; i++) {
@@ -316,9 +328,63 @@ static void SSForceDefaultTab(id ctrl) {
             if ([cn containsString:@"Chat"] || [cn containsString:@"Message"] || [cn containsString:@"Session"]) { idx = i; break; }
         }
     }
-    if (idx != NSNotFound && tc.selectedIndex != idx) {
-        SSLog(@"force default tab -> %ld", (long)idx);
+    return idx;
+}
+
+// 聊天页是横向分页容器 SoulChatList.SOChatTabHScrollView（content=2*屏宽）。
+// 被"提前硬切"时它的 contentOffset 会被顶到半宽(≈430)，停在空的第 2 页，
+// 表现就是"聊天记录空了"。这里把它复位回第 1 页。
+static void SSWalkFixChatOffset(UIView *v, int depth) {
+    if (depth > 40) return;
+    NSString *cn = NSStringFromClass([v class]);
+    if ([v isKindOfClass:[UIScrollView class]] && [cn containsString:@"SOChatTabHScrollView"]) {
+        UIScrollView *sv = (UIScrollView *)v;
+        if (sv.contentOffset.x != 0) {
+            SSLog(@"fix chat tab offset x=%.1f -> 0 (%@)", sv.contentOffset.x, cn);
+            [sv setContentOffset:CGPointMake(0, sv.contentOffset.y) animated:NO];
+        }
+    }
+    for (UIView *sub in v.subviews) SSWalkFixChatOffset(sub, depth + 1);
+}
+
+static UIWindow *SSKeyWindow(void) {
+    for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+        if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+            if (w.isKeyWindow) return w;
+        }
+    }
+    return [UIApplication sharedApplication].keyWindow;
+}
+
+static void SSFixChatTabScroll(void) {
+    UIWindow *w = SSKeyWindow();
+    if (w) SSWalkFixChatOffset(w, 0);
+}
+
+static BOOL gDidDefaultChat = NO;
+static int  gChatGuardTicks = 0;
+
+// 延迟到 App 就绪后再切（不再在 viewDidAppear 当场硬切），并做短暂"守夜"，
+// 因为 App 启动流程后段可能把 selectedIndex 改回默认广场页。
+static void SSEnsureChatTab(id ctrl) {
+    if (!kDefaultToChat) return;
+    if (![ctrl isKindOfClass:[UITabBarController class]]) return;
+    UITabBarController *tc = (UITabBarController *)ctrl;
+    NSInteger idx = SSFindChatTabIndex(tc);
+    if (idx == NSNotFound) return;
+    if (tc.selectedIndex != idx) {
+        SSLog(@"default_chat: select chat tab %ld (was %ld)", (long)idx, (long)tc.selectedIndex);
         tc.selectedIndex = idx;
+    }
+    // 切过去之后 contentOffset 才有意义 -> 兜底复位分页
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SSFixChatTabScroll();
+    });
+    if (++gChatGuardTicks < 5) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            SSEnsureChatTab(ctrl);
+        });
     }
 }
 
@@ -326,10 +392,19 @@ static void (*orig_tabCtrlViewDidAppear)(id, SEL, BOOL);
 static void hook_tabCtrlViewDidAppear(id self, SEL _cmd, BOOL animated) {
     orig_tabCtrlViewDidAppear(self, _cmd, animated);
     SSLogTabVCs(self);
-    SSForceDefaultTab(self);
-    __block id c = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ SSForceDefaultTab(c); });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ SSForceDefaultTab(c); });
+
+    // ★ v1.8.0 修复：不再在 viewDidAppear 当场硬切 selectedIndex —— 那时 App
+    //   还没就绪，会把聊天页横向分页 SOChatTabHScrollView 的 contentOffset 顶到
+    //   半宽(≈430)，停在空的第 2 页，表现就是"聊天记录没了"。
+    //   改为延迟到 App 稳定后再切，并做 offset 兜底复位 + 短暂守夜。
+    if (kDefaultToChat && !gDidDefaultChat) {
+        gDidDefaultChat = YES;
+        gChatGuardTicks = 0;
+        __block id c = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            SSEnsureChatTab(c);
+        });
+    }
 
     static BOOL scheduled = NO;
     if (!scheduled && kDiag) {
@@ -428,12 +503,12 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kHideAIGCBtn    = SSFlag(@"aigc",         YES);
         kHideEmojiAssoc = SSFlag(@"emoji",        YES);
         kDiag           = SSFlag(@"diag",         YES);
-        kAigcGet        = SSFlag(@"aigc_get",     NO);
+        kAigcGet        = SSFlag(@"aigc_get",     YES);
         kAigcSet        = SSFlag(@"aigc_set",     YES);
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.7.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.8.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d diag=%d | aigc_get=%d aigc_set=%d aigc_hide=%d aigc_action=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kDiag,
