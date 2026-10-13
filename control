@@ -1,8 +1,8 @@
 Package: com.huhansibuxin.soulslim
 Name: SoulSlim
-Version: 1.9.0
+Version: 1.10.0
 Architecture: iphoneos-arm64
-Description: SOUL 精简：隐藏底部「星球」「发布瞬间」两个按钮、移除聊天输入栏 AI 灯泡、关闭输入联想表情、隐藏未开键盘那一排快捷功能（仅视觉），并把底部重排为 广场/聊天/自己 平均分布。v1.9.0 彻底移除「默认进聊天页」这个功能 —— 实测证明它就是「聊天记录消失」的唯二元凶：启动期硬切 tab 会把聊天页横向分页容器 SOChatTabHScrollView 的内容建到第 2 页，第一页从不创建，无论怎么复位 offset 都是空白（数据一直没丢）。其余功能全部保留。单 dylib，TrollFools 注入。
+Description: SOUL 精简：隐藏底部「星球」「发布瞬间」两个按钮、移除聊天输入栏 AI 灯泡、关闭输入联想表情、隐藏未开键盘那一排快捷功能（仅视觉）、底部重排为 广场/聊天/自己 平均分布。v1.10.0 重新实现「默认进聊天页」——改走 App 自己的正规切 tab 入口 selectTabWithType:isUpload:withExtension:（type 4 = 聊天）而非裸设 selectedIndex（v1.7/v1.8 的裸切会把聊天页横向分页容器搞坏导致空白）。并加 tab 切换诊断 dump。单 dylib，TrollFools 注入。
 Maintainer: huhansibuxin
 Author: huhansibuxin
 Section: Tweaks

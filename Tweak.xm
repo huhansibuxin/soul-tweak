@@ -1,6 +1,16 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.9.0  (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.10.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ─────────── v1.10.0：重新实现「默认进聊天页」——改走 App 自己的正规入口 ──────────
+//  v1.9.0 已证明：裸改 UITabBarController.selectedIndex 会把聊天页横向分页容器
+//  SOChatTabHScrollView 搞坏（唯一内容容器建到 x=430 且为空，第 1 页从不创建）。
+//  本版改用 App 内部切 tab 的正规 API：
+//      -[NewTabBarController selectTabWithType:isUpload:withExtension:]
+//  由 -[NewTabBarController tabIndex:] 反汇编确认映射：type 4 -> index 3 = 聊天。
+//  这是 App 自己跳转（推送/URL/红点）走的路，会做完整 tabbar 准备与页面预热，
+//  而不是绕过准备流程裸设 selectedIndex。cfg: default_chat=1 开（默认）/ 0 关。
+//  另加诊断 hook tabBarController:didSelectViewController:，每次切 tab 后 dump 视图树。
 //
 //  ───────────── v1.9.0：彻底移除「默认进聊天页」（它就是聊天页变空的元凶）────
 //  实机结论（SSH 导出聊天页视图树 + 逐项 cfg 二分，均已复现）：
@@ -25,8 +35,7 @@
 //     aigc_action 是否拦截点击 aigcChatTopicAction
 //
 //  其余功能开关（沙盒 Documents/soulslim.cfg, key=0/1, 缺省=开启）：
-//     planet / publish / relayout / topfunc / aigc / emoji / diag
-//  注：default_chat 开关已废弃（该功能整体移除）。
+//     planet / publish / relayout / default_chat / topfunc / aigc / emoji / diag
 // ============================================================================
 
 #import <Foundation/Foundation.h>
@@ -71,6 +80,7 @@ static BOOL kHideAIGCBtn    = YES;
 static BOOL kHideEmojiAssoc = YES;
 static BOOL kHideTopFunc    = YES;
 static BOOL kRelayoutTabBar = YES;
+static BOOL kDefaultToChat  = YES;
 static BOOL kVerboseLog     = YES;
 static BOOL kDiag           = YES;
 
@@ -301,18 +311,42 @@ static void SSLogTabVCs(id ctrl) {
           NSStringFromClass([tc.selectedViewController class]));
 }
 
+// ★ 走 App 自己的切 tab 入口（不要裸设 selectedIndex）
+// 由 -[NewTabBarController tabIndex:] 反汇编确认：type 4 -> index 3 = 聊天
+static BOOL gDidDefaultChat = NO;
+
+static void SSSelectChatTab(id ctrl) {
+    if (!kDefaultToChat) return;
+    if (![ctrl isKindOfClass:[UITabBarController class]]) return;
+    SEL s = NSSelectorFromString(@"selectTabWithType:isUpload:withExtension:");
+    if (![ctrl respondsToSelector:s]) {
+        SSLog(@"selectTabWithType: not found on %@", NSStringFromClass([ctrl class]));
+        return;
+    }
+    SSLog(@"default_chat: -> selectTabWithType:4 isUpload:NO (cur=%ld)",
+          (long)((UITabBarController *)ctrl).selectedIndex);
+    ((void (*)(id, SEL, NSInteger, BOOL, id))objc_msgSend)(ctrl, s, 4, NO, nil);
+}
+
 static void (*orig_tabCtrlViewDidAppear)(id, SEL, BOOL);
 static void hook_tabCtrlViewDidAppear(id self, SEL _cmd, BOOL animated) {
     orig_tabCtrlViewDidAppear(self, _cmd, animated);
     SSLogTabVCs(self);
 
-    // ★ v1.9.0：这里原本有「默认进聊天页」的强制切 tab 逻辑（v1.7 当场切 /
-    //   v1.8 延迟 2.2s 切），已整段删除 —— 它是聊天页变空的唯二元凶：
-    //   启动期硬切 selectedIndex 会让聊天页横向分页容器 SOChatTabHScrollView
-    //   把唯一的内容容器建到第 2 页(x=430)，第 1 页(x=0) 从不创建，
-    //   于是无论怎么复位 contentOffset 都看不到会话列表。
-    //   现在完全不动 tab，只保留诊断日志。
+    // ★ v1.10.0：重新实现「默认进聊天页」，但改走 App 自己的正规入口
+    //   -[NewTabBarController selectTabWithType:isUpload:withExtension:]（type 4 = 聊天）。
+    //   v1.7/v1.8 裸改 selectedIndex 会把聊天页横向分页容器搞坏，已弃用。
+    //   延迟到 App 稳定后再切；切后 1.5s 复查一次（App 后段可能把 tab 拨回广场）。
     __block id c = self;
+    if (kDefaultToChat && !gDidDefaultChat) {
+        gDidDefaultChat = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            SSSelectChatTab(c);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                SSSelectChatTab(c);
+            });
+        });
+    }
 
     static BOOL scheduled = NO;
     if (!scheduled && kDiag) {
@@ -326,6 +360,18 @@ static void hook_tabCtrlViewDidAppear(id self, SEL _cmd, BOOL animated) {
             SSRunLayoutDump(@"6.0s");
         });
     }
+}
+
+// 诊断：每次底部 tab 切换后 dump 一次视图树（用于对比「程序切」vs「手动点」）
+static void (*orig_tabCtrlDidSelectVC)(id, SEL, UITabBarController *, UIViewController *);
+static void hook_tabCtrlDidSelectVC(id self, SEL _cmd, UITabBarController *tbc, UIViewController *vc) {
+    orig_tabCtrlDidSelectVC(self, _cmd, tbc, vc);
+    NSInteger idx = tbc.selectedIndex;
+    SSLog(@"didSelect: index=%ld (%@)", (long)idx, NSStringFromClass([vc class]));
+    if (!kDiag) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SSRunLayoutDump([NSString stringWithFormat:@"after_sel_%ld", (long)idx]);
+    });
 }
 
 #pragma mark - SOInputBar hooks（AI 灯泡）
@@ -406,6 +452,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kHidePlanet     = SSFlag(@"planet",       YES);
         kHidePublish    = SSFlag(@"publish",      YES);
         kRelayoutTabBar = SSFlag(@"relayout",     YES);
+        kDefaultToChat  = SSFlag(@"default_chat", YES);
         kHideTopFunc    = SSFlag(@"topfunc",      YES);
         kHideAIGCBtn    = SSFlag(@"aigc",         YES);
         kHideEmojiAssoc = SSFlag(@"emoji",        YES);
@@ -415,9 +462,9 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.9.0 loaded (pid=%d) ===", getpid());
-        SSLog(@"flags: planet=%d publish=%d relayout=%d topfunc=%d aigc=%d emoji=%d diag=%d | aigc_get=%d aigc_set=%d aigc_hide=%d aigc_action=%d",
-              kHidePlanet, kHidePublish, kRelayoutTabBar,
+        SSLog(@"=== SoulSlim v1.10.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d diag=%d | aigc_get=%d aigc_set=%d aigc_hide=%d aigc_action=%d",
+              kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kDiag,
               kAigcGet, kAigcSet, kAigcHide, kAigcAction);
 
@@ -427,6 +474,8 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
 
         SSHook(SSClass(@"NewTabBarController"), @"viewDidAppear:",
                (IMP)&hook_tabCtrlViewDidAppear, (IMP *)&orig_tabCtrlViewDidAppear);
+        SSHook(SSClass(@"NewTabBarController"), @"tabBarController:didSelectViewController:",
+               (IMP)&hook_tabCtrlDidSelectVC, (IMP *)&orig_tabCtrlDidSelectVC);
 
         Class inputBar = SSClass(@"SOInputBar");
         SSHook(inputBar, @"setShowAIGCChatTopicBtn:", (IMP)&hook_setShowAIGCChatTopicBtn, (IMP *)&orig_setShowAIGCChatTopicBtn);
