@@ -1,15 +1,16 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.17.1 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.17.2 (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
-//  ── v1.17.1：最小化修「广场刷新态后正中聊天点不动」 ──
-//   根因：广场往下滑进「刷新/上传」态，Soul 走
-//     -[SOTabBar setSquareTabbarUpdateStatus:] → -[SOTabBar updateTabbarSquareUploadView:]
-//   把刷新图标 secondItem_upload（_createLottie... widthScale=2.5 → 正中 0.5W，28×28，
-//   UIView 默认吃触摸）setHidden:NO 放出来，正好压住被挪到正中的「聊天」按钮 ⇒ 点聊天没反应。
-//   最小改法：只挂 updateTabbarSquareUploadView: 一个方法 —— 跑完原实现后，把刷新图标挪到
-//   「广场」那格（1/6，最左）并设 userInteractionEnabled=NO，它就再也挡不住聊天。
-//   （v1.17.0 补挂的一堆刷新钩子 + 装饰去交互太多且签名没对上，会闪退 + 图标丢失，已全部撤掉。）
+//  ── v1.17.2：修「广场滑到刷新态闪退」+ 快捷功能条层级诊断 ──
+//   闪退根因（日志实证）：pid 15586 会话里 `refresh icon -> square slot` 同一条连刷几百行后
+//   进程被重启 —— 主线程**死循环**被 watchdog 杀掉（无崩溃报告）。
+//   循环成因：v1.17.1 的 updateTabbarSquareUploadView: hook 里既改刷新图标 center、
+//   又跑 SSRelayoutTabBar → 改 frame 触发 layout → Soul 每次 layout 又把图标摆回 0.5W → 我们再改
+//   → 无限循环。**改 frame 必然触发 layout，不能这么干。**
+//   修法：该 hook 里只做一件事 —— `secondItem_upload.userInteractionEnabled = NO`。
+//   改 userInteractionEnabled **不触发 layout**，天然无循环；刷新图标不再吃触摸，
+//   也就不再挡住被挪到正中的「聊天」按钮。位置/外观一律不动。
 //
 //  ── v1.16.0：底栏图标跟随重排 + 消加载延迟 + 防重建 + 禁用单聊页右滑进空间 ──
 //   1) 底栏「图标位置不对 / 中间聊天点不动」根治：
@@ -373,22 +374,25 @@ static void hook_tabBarPlayAnimation(id self, SEL _cmd, NSInteger appear, NSInte
 
 // 广场「刷新」态：Soul 走 setSquareTabbarUpdateStatus: → updateTabbarSquareUploadView:，
 // 把刷新图标 secondItem_upload（_setupTabBarLottieItems 里以 widthScale=2.5 创建 → 正中 0.5W，
-// 28×28，UIView 默认吃触摸）setHidden:NO 放出来，正好压住被挪到正中的「聊天」按钮 ⇒ 点聊天没反应。
-// 最小改法：刷新态里把刷新图标挪到广场那格（1/6，最左），并禁掉它自己的触摸，别挡聊天。
+// 28×28）setHidden:NO 放出来，正好压住被挪到正中的「聊天」按钮 ⇒ 点聊天没反应。
+// ⚠️ 血泪：这个 hook 里**绝不能改 frame / 调重排**。改了 center 会触发 layout，
+//    而 Soul 每次 layout 又把刷新图标摆回 0.5W，于是「我们改→它摆回→我们再改」无限循环，
+//    主线程被 watchdog 杀掉（无崩溃报告，日志里同一条 refresh 行刷几百遍）。
+//    改 userInteractionEnabled 不触发 layout，天然无循环 —— 这正是我们要的：
+//    只让它「不吃触摸」，位置/外观一律不动，就不会再挡住聊天。
+static BOOL gSquareUploadLogged = NO;
 static void (*orig_updateSquareUploadView)(id, SEL, id);
 static void hook_updateSquareUploadView(id self, SEL _cmd, id x) {
     if (orig_updateSquareUploadView) orig_updateSquareUploadView(self, _cmd, x);
 
     UIView *up = (UIView *)SSCall0(self, @"secondItem_upload");
-    if (up && [up isKindOfClass:[UIView class]]) {
-        CGFloat nx = SSBarWidth(self) * (1.0 / 6.0);
-        CGPoint c = up.center;
-        if (fabs(c.x - nx) > 0.5) { c.x = nx; up.center = c; }
-        up.userInteractionEnabled = NO;   // 不抢触摸
-        SSLog(@"refresh icon -> square slot x=%.1f", nx);
+    if (up && [up isKindOfClass:[UIView class]] && up.userInteractionEnabled) {
+        up.userInteractionEnabled = NO;   // 只关触摸，不碰 frame（避免 layout 死循环）
+        if (!gSquareUploadLogged) {
+            gSquareUploadLogged = YES;
+            SSLog(@"refresh icon touch disabled (no layout change)");
+        }
     }
-    SSApplyTabBarHiding(self);
-    SSRelayoutTabBar(self);
 }
 
 #pragma mark - 「默认落聊天页」：启动期改写 App 的 tab 选择
@@ -550,7 +554,41 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
     if (!kHideTopFunc) return;
     SSFadeTopFuncCells((UIView *)self);
     static BOOL once = NO;
-    if (!once) { once = YES; SSLog(@"topFunc visual fade applied (布局/高度未改动)"); }
+    if (!once) {
+        once = YES;
+        SSLog(@"topFunc visual fade applied (布局/高度未改动)");
+        // 一次性把「快捷功能条」的层级/布局方式 dump 出来，判断是约束还是 frame，
+        // 以及它下面/上面的兄弟视图（聊天输入框）是谁 —— 决定「高度归零」的正确改法。
+        UIView *v = (UIView *)self;
+        SSLog(@"topFunc: class=%@ frame=%@ hidden=%d alpha=%.2f",
+              NSStringFromClass([v class]), NSStringFromCGRect(v.frame), v.hidden, v.alpha);
+        SSLog(@"topFunc: super=%@", NSStringFromClass([v.superview class]));
+        UIView *sup = v.superview;
+        if (sup) {
+            SSLog(@"topFunc super frame=%@ %@", NSStringFromCGRect(sup.frame),
+                  sup.translatesAutoresizingMaskIntoConstraints ? @"(frame-based)" : @"(autolayout)");
+            for (UIView *sib in sup.subviews) {
+                SSLog(@"   sib %@ frame=%@ hidden=%d inter=%d",
+                      NSStringFromClass([sib class]), NSStringFromCGRect(sib.frame),
+                      sib.hidden, sib.userInteractionEnabled);
+            }
+            SSLog(@"topFunc grand=%@", NSStringFromClass([sup.superview class]));
+            for (UIView *sib in sup.superview.subviews) {
+                SSLog(@"   gsib %@ frame=%@ hidden=%d",
+                      NSStringFromClass([sib class]), NSStringFromCGRect(sib.frame), sib.hidden);
+            }
+        }
+        // 自身的高度约束（若有）
+        for (NSLayoutConstraint *c in v.constraints) {
+            if (c.firstAttribute == NSLayoutAttributeHeight)
+                SSLog(@"topFunc self height constraint: %@ (const=%.1f)", c, c.constant);
+        }
+        for (NSLayoutConstraint *c in sup.constraints) {
+            if ((c.firstItem == v || c.secondItem == v) &&
+                (c.firstAttribute == NSLayoutAttributeHeight || c.secondAttribute == NSLayoutAttributeHeight))
+                SSLog(@"topFunc super height constraint: %@ (const=%.1f)", c, c.constant);
+        }
+    }
 }
 
 #pragma mark - 装载
@@ -587,7 +625,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.17.1 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.17.2 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d diag=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kDiag);

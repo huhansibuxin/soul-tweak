@@ -1,8 +1,8 @@
 Package: com.huhansibuxin.soulslim
 Name: SoulSlim
-Version: 1.17.1
+Version: 1.17.2
 Architecture: iphoneos-arm64
-Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、隐藏未开键盘那一排快捷功能（仅视觉）、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.17.1 修「广场往下滑进刷新态后正中聊天点不动」：广场下滑会进刷新/上传态，Soul 走 setSquareTabbarUpdateStatus: → updateTabbarSquareUploadView: 把刷新图标 secondItem_upload（正中 0.5W，默认吃触摸）放出来压住被挪到正中的「聊天」按钮。最小改法：只挂 updateTabbarSquareUploadView:，跑完把刷新图标挪到「广场」那格（1/6 最左）并禁掉其触摸，不再挡聊天。v1.17.0 补挂的一堆刷新钩子（签名没对上会闪退、图标丢失）+ 装饰去交互已全部撤掉。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场。单 dylib，TrollFools 注入。
+Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、隐藏未开键盘那一排快捷功能（仅视觉）、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.17.2 修「广场滑到刷新态闪退」：日志实测刷新态日志同一条刷几百行后进程被杀 —— 主线程死循环被 watchdog 干掉（无崩溃报告）。成因是 v1.17.1 的刷新态 hook 既改图标 center 又跑重排，改 frame 触发 layout、Soul 每次 layout 又摆回原位，形成无限循环。现该 hook 只做一件事：把刷新图标 secondItem_upload 的 userInteractionEnabled 设为 NO（改此项不触发 layout，天然无循环），刷新图标不再吃触摸、也就不挡正中的聊天按钮，位置外观一律不动。另加：快捷功能条（礼物那条）层级一次性 dump，用于判断约束/frame 布局以便「高度归零且聊天框可点」。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，topfunc=0 关闭快捷条淡出。单 dylib，TrollFools 注入。
 Maintainer: huhansibuxin
 Author: huhansibuxin
 Section: Tweaks
