@@ -397,10 +397,10 @@ static void hook_tabCtrlViewDidAppear(id self, SEL _cmd, BOOL animated) {
     //   还没就绪，会把聊天页横向分页 SOChatTabHScrollView 的 contentOffset 顶到
     //   半宽(≈430)，停在空的第 2 页，表现就是"聊天记录没了"。
     //   改为延迟到 App 稳定后再切，并做 offset 兜底复位 + 短暂守夜。
+    __block id c = self;
     if (kDefaultToChat && !gDidDefaultChat) {
         gDidDefaultChat = YES;
         gChatGuardTicks = 0;
-        __block id c = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             SSEnsureChatTab(c);
         });
