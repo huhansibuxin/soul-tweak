@@ -1,6 +1,27 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.26.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.27.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.27.0：修「刷新态聊天文字消失」+ 清理死代码 + 降主线程开销 ──
+//    v1.26 设备日志实锤：三格重排全部正确、聊天 label 从 refresh 到 +3s 一直是
+//    `txt=聊天 hid=0 a=1.00`；但 **[refresh+3s] dump 之后**日志又冒出一次
+//    `hide publish button (idx2)` ⇒ **Soul 在 3 秒后仍在动底栏**，而 dump 到此为止拍不到。
+//    真凶：中间那个 `SOTabAnimatedImageView`（46×46，压在 0.5W，覆盖 y≈-4~42，与聊天文字
+//    y≈34~47 在 y=34~42 重叠）**只被「一次性 SSHideView」藏了一次**、没挂复活守护 ⇒
+//    Soul 晚一点把它再放出来，就盖住了聊天文字（用户看到「聊天两字消失」）。
+//    修法：
+//      · 中间的 SOTabAnimatedImageView 由「一次性隐藏」升级为 **SSHardKillView +
+//        SSGuardAgainstRevive**（硬屏蔽 + KVO 复活守护）⇒ 一被显示就即刻再杀，永不盖字。
+//      · 刷新态后的异步纠正点由 0.5/1.4/3/6s 四次**精简为 0.6s / 3s 两次**（dump 证明中间
+//        两次无实际作用）。
+//    清理（死代码 / 主线程开销）：
+//      · **删除整套 KVO 位置守护 `SSFrameGuard` / `SSGuardFrame` / `gGuardTargetX`** ——
+//        v1.24 日志证明 `frame guard` 从未触发（Soul 从不挪按钮 center），纯属给多个视图
+//        白挂 KVO 观察者的开销。
+//      · `SSNeutralizeDecorRecursive` 增加 `hidden` 子树跳过（隐藏子树不参与 hitTest，
+//        无需下钻）⇒ 减少每次 layout 的整树递归。
+//    保留：v1.26 手势收窄（中间格才切 tab）+ 删除 hitTest 夺回、v1.23 掐长按手势、
+//    v1.22 硬屏蔽 + 复活守护。
 //
 //  ── v1.26.0：手势收窄到「中间格」+ 删除 hitTest 夺回 —— 根治「三格全点不动 / 穿透」──
 //    v1.25.0 设备日志实锤：`[tap] MID hit` + `switch to CHAT tab` 大量打印，且落点
@@ -333,52 +354,11 @@ static void SSGuardAgainstRevive(UIView *v) {
            context:NULL];
 }
 
-// ---- 位置守护（KVO 盯 center.x，事件驱动、零轮询）--------------------------------
-// 真因（v1.23 设备日志 + 老板实测）：dump[refresh] / [+0.5s] / [+1.4s] 三次快照底栏都正常，
-// 但 [refresh+1.4s] 之后日志里又冒出一次 `hide publish button (idx2)` —— 说明 **Soul 在刷新态
-// 之后还会异步重新布局 tab 按钮 / 图标**，把我们已经摆到 1/6 · 1/2 · 5/6 的位置覆盖回原位：
-//   · 按钮被挪走 ⇒ 中间没按钮 ⇒ 点不动、「聊天」两字跑到别处（用户看到「字不见」）；
-//   · 图标留在新位、文字被挪走 ⇒ 图标与文字错位。
-// 仅在 0.5s / 1.4s 各纠一次**够不着**更晚的动作。改用 KVO 盯住每个目标视图的 center：
-// 一旦偏离目标即刻拨回。拨回后位置已对，下次回调 |Δ|<=1 不再动 ⇒ 自动收敛，不会死循环
-// （规避 v1.17.1「改 frame 触发 layout 再改」的死循环教训）。
-static NSMutableDictionary<NSString *, NSNumber *> *gGuardTargetX = nil;
-
-@interface SSFrameGuard : NSObject
-@end
-@implementation SSFrameGuard
-- (void)observeValueForKeyPath:(NSString *)kp ofObject:(id)obj
-                        change:(NSDictionary *)ch context:(void *)ctx {
-    if (![obj isKindOfClass:[UIView class]]) return;
-    UIView *v = (UIView *)obj;
-    if (v.hidden || v.alpha < 0.01) return;
-    NSNumber *tn = gGuardTargetX[[NSString stringWithFormat:@"%p", v]];
-    if (!tn) return;
-    CGFloat tx = tn.doubleValue, cx = v.center.x;
-    if (fabs(cx - tx) > 1.0) {
-        static int gFixedFrames = 0;
-        if (gFixedFrames < 60) { gFixedFrames++;
-            SSLog(@"frame guard: %@ cx %.0f -> %.0f", NSStringFromClass([v class]), cx, tx); }
-        CGPoint c = v.center; c.x = tx; v.center = c;
-    }
-}
-@end
-
-static SSFrameGuard *gFrameGuard = nil;
-static void SSGuardFrame(UIView *v, CGFloat tx) {
-    if (!v) return;
-    static const void *kFrameGuardKey = &kFrameGuardKey;
-    if (objc_getAssociatedObject(v, kFrameGuardKey)) {
-        gGuardTargetX[[NSString stringWithFormat:@"%p", v]] = @(tx);   // 目标可能因屏宽变化更新
-        return;
-    }
-    if (!gFrameGuard)   gFrameGuard = [SSFrameGuard new];
-    if (!gGuardTargetX) gGuardTargetX = [NSMutableDictionary dictionary];
-    gGuardTargetX[[NSString stringWithFormat:@"%p", v]] = @(tx);
-    objc_setAssociatedObject(v, kFrameGuardKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [v addObserver:gFrameGuard forKeyPath:@"center"
-           options:NSKeyValueObservingOptionNew context:NULL];
-}
+// ---- 位置守护已删除（v1.27.0）----
+// v1.24 设备日志实锤：`frame guard` **一次都没打印** ⇒ Soul 从没挪过按钮 center，
+// 「按钮被挪走 ⇒ 中间点不动」这个假设是错的。整套 KVO 盯 center 的守护（SSFrameGuard /
+// SSGuardFrame / gGuardTargetX）属**零触发的死代码**，还平白给多个视图挂了 KVO 观察者
+// （每次 center 变化都回调）⇒ 全部删除，减少主线程无谓开销。
 
 static NSString *SSButtonLabelText(UIView *btn) {
     for (UIView *sv in btn.subviews) {
@@ -651,7 +631,6 @@ static void SSRelayoutTabBarIcons(id bar) {
     CGFloat W = SSBarWidth(bar);
 
     SSMoveIconCenterX(SSCall0(bar, @"secondItem_upload"), W * (1.0 / 6.0));
-    SSGuardFrame((UIView *)SSCall0(bar, @"secondItem_upload"), W * (1.0 / 6.0));
 
     // 兜底：userItem 名字唯一 = 「自己」头像容器（30×30），语义固定 slot4=0.9W→5/6。
     // 它由 _setupTabBarUserItem 创建，晚于 _setupTabBarLottieItems，历史上一直漏记槽位
@@ -667,9 +646,9 @@ static void SSRelayoutTabBarIcons(id bar) {
         NSNumber *sn = gOutletSlot ? gOutletSlot[nm] : nil;
         if (!sn) continue;                             // 槽位未知 → 一律不动，避免误伤
         switch (sn.intValue) {
-            case 1: SSMoveIconCenterX(v, W * (1.0 / 6.0)); SSGuardFrame(v, W * (1.0 / 6.0)); break;
-            case 3: SSMoveIconCenterX(v, W * 0.5);         SSGuardFrame(v, W * 0.5);         break;
-            case 4: SSMoveIconCenterX(v, W * (5.0 / 6.0)); SSGuardFrame(v, W * (5.0 / 6.0)); break;
+            case 1: SSMoveIconCenterX(v, W * (1.0 / 6.0)); break;
+            case 3: SSMoveIconCenterX(v, W * 0.5);         break;
+            case 4: SSMoveIconCenterX(v, W * (5.0 / 6.0)); break;
             default:   // slot0 星球 / slot2 发布 → 彻底屏蔽（含子树交互/手势）
                 SSHardKillView(v);
                 SSGuardAgainstRevive(v);
@@ -685,7 +664,8 @@ static void SSRelayoutTabBarIcons(id bar) {
 //    吃触摸的正是「深层」子视图（装饰容器的孙辈）；v1.19 只关直系，够不着它，所以一直没修好。
 static void SSNeutralizeDecorRecursive(UIView *v) {
     for (UIView *sv in v.subviews) {
-        if (SSIsTabBarButton(sv)) continue;                 // 按钮自身保留可交互
+        if (SSIsTabBarButton(sv)) continue;                 // 按钮自身（含内部 label）保留可交互
+        if (sv.hidden) continue;                            // ⚡隐藏子树不参与 hitTest，无需下钻（省遍历）
         if (sv.userInteractionEnabled) sv.userInteractionEnabled = NO;
         SSNeutralizeDecorRecursive(sv);                     // 继续下钻，关掉深层装饰
     }
@@ -697,15 +677,19 @@ static void SSNeutralizeDecor(id bar) {
     NSArray<UIView *> *btns = SSOrderedTabBarButtons(barV);
     if (btns.count < 3) return;                 // 按钮还没建好 → 先不动，避免误伤
 
-    // ① 隐藏「正中」的发布凸起大图（SOTabAnimatedImageView，46×46，位于 0.5W）：
-    //    它不属于任何 outlet，发布被隐藏时它也必须藏；否则刷新态一旦被 Soul 放出，
-    //    就正好压在「被移到正中的聊天按钮」上 ⇒ 点聊天没反应。
+    // ① 硬屏蔽「正中」的发布凸起大图（SOTabAnimatedImageView，46×46，位于 0.5W，覆盖 y≈-4~42）：
+    //    它不属于任何 outlet，发布被隐藏时它也必须藏；否则刷新态一旦被 Soul 放出，就正好压在
+    //    「被移到正中的聊天按钮」上 —— 既挡点击、也**盖住聊天文字**（用户看到「聊天两字消失」）。
+    //    ⚠️ v1.27.0：Soul 会在刷新态之后**很晚**又把它放出来（日志 [refresh+3s] dump 之后又冒出
+    //    `hide publish button (idx2)`）⇒ 此前只做「一次性 SSHideView」，晚到的显示没兜住，所以
+    //    文字会消失。改为硬屏蔽（连子树交互/手势一起拆）+ **挂复活守护**：一被显示就即刻再杀。
     CGFloat midX = barV.bounds.size.width / 2.0;
     for (UIView *sv in barV.subviews) {
         if ([NSStringFromClass([sv class]) containsString:@"SOTabAnimatedImageView"] &&
-            fabs(sv.center.x - midX) < 30.0) {
-            if (!sv.hidden || sv.alpha > 0.01) SSLog(@"hide center publish image view (0.5W)");
-            SSHideView(sv);
+            fabs(sv.center.x - midX) < 40.0) {
+            if (!sv.hidden || sv.alpha > 0.01) SSLog(@"hide center publish overlay (0.5W)");
+            SSHardKillView(sv);
+            SSGuardAgainstRevive(sv);
         }
     }
 
@@ -884,13 +868,8 @@ static void SSRelayoutTabBar(id bar) {
     gChatBtn = SSFindChatButton(barV);
     SSKillBarLongPress(barV);
 
-    // 给三个目标按钮挂位置守护：Soul 在刷新态之后会异步把它们挪回原位（导致「中间没按钮
-    // ⇒ 点不动 / 文字跑到别处」，且与已被守护的图标错位）。KVO 一偏离即拨回，收敛无死循环。
-    if (btns.count >= 5) {
-        if (!btns[1].hidden) SSGuardFrame(btns[1], W * (1.0 / 6.0));
-        if (!btns[3].hidden) SSGuardFrame(btns[3], W * 0.5);
-        if (!btns[4].hidden) SSGuardFrame(btns[4], W * (5.0 / 6.0));
-    }
+    // （v1.27.0 删除了给按钮挂 KVO 位置守护的代码：v1.24 日志证明 Soul 从不挪按钮 center，
+    //   那套守护零触发、纯属主线程开销。）
 
     // ★ 主动切「聊天」tab：装 tap 手势（v1.25.0 正解，见上方注释）
     SSInstallTapGesture(barV);
@@ -993,37 +972,27 @@ static void hook_updateSquareUploadView(id self, SEL _cmd, BOOL x) {
     //    · SSRelayoutTabBar 内部「位置已对则不改」（|Δx|>0.5 才动）⇒ 状态收敛、不会死循环
     //      （v1.17.1 的死循环是「改刷新图标 center + 同步触发 layout」互相激发，与此不同）。
     static int gRecheckRounds = 0;
-    if (gRecheckRounds < 1) {                 // 每进程最多排一轮（两个时刻）
+    if (gRecheckRounds < 1) {                 // 每进程最多排一轮
         gRecheckRounds++;
         __weak UIView *wb = (UIView *)self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+        // v1.27.0 精简：原为 0.5/1.4/3/6s 四次全量重排，但 dump 显示从 refresh 到 +3s 底栏**始终
+        //   正常** ⇒ 中间两次（1.4s/6s）无实际作用，删掉减轻主线程开销。保留两个关键点：
+        //   · +0.6s：刷新态动画基本落定，纠正一次；
+        //   · +3s  ：Soul 在这之后还会再动一次底栏（日志 [refresh+3s] 后又冒 hide publish），再兜一次。
+        //   晚到的「中间覆盖层被放出」由 SSGuardAgainstRevive 守护兜住，不依赖异步重排。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             UIView *bar = wb; if (!bar) return;
             SSApplyTabBarHiding(bar);
             SSRelayoutTabBar(bar);
-            if (kDiag && gSquareDumps < 5) { gSquareDumps++; SSDumpTabBar(bar, "refresh+0.5s"); }
+            if (kDiag && gSquareDumps < 5) { gSquareDumps++; SSDumpTabBar(bar, "refresh+0.6s"); }
         });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.4 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            UIView *bar = wb; if (!bar) return;
-            SSApplyTabBarHiding(bar);
-            SSRelayoutTabBar(bar);
-            if (kDiag && gSquareDumps < 5) { gSquareDumps++; SSDumpTabBar(bar, "refresh+1.4s"); }
-        });
-        // +3s / +6s：v1.23 日志显示 [refresh+1.4s] 之后 Soul 还会再动一次底栏
-        //（紧接着又打印 hide publish button idx2）⇒ 补两个更晚的纠正点兜住。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             UIView *bar = wb; if (!bar) return;
             SSApplyTabBarHiding(bar);
             SSRelayoutTabBar(bar);
-            if (kDiag) SSDumpTabBar(bar, "refresh+3s");
-        });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            UIView *bar = wb; if (!bar) return;
-            SSApplyTabBarHiding(bar);
-            SSRelayoutTabBar(bar);
+            if (kDiag && gSquareDumps < 5) { gSquareDumps++; SSDumpTabBar(bar, "refresh+3s"); }
         });
     }
 }
@@ -1240,7 +1209,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.26.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.27.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d diag=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kDiag);

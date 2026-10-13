@@ -1,8 +1,8 @@
 Package: com.huhansi.soulslim
 Name: SoulSlim
-Version: 1.26.0
+Version: 1.27.0
 Architecture: iphoneos-arm64
-Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、收掉未开键盘那一排快捷功能、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.26.0 收窄手势判定并删除 hitTest 夺回—— 根治「三格全点不动 / 穿透」。v1.25 日志实锤：tap 手势的落点 (134,14)/(137,7)/(141,9)（广场侧）与 (235,33)/(287,21)（自己侧）全被判成中间区 ⇒ 中间判定 0.20W（±86pt）太宽，把左右两格一起吞进「中间」，加上手势 cancelsTouchesInView=YES 挂在整条 bar ⇒ 左右两格触摸被取消且都去切聊天 ⇒ 点哪都点不动（全穿到聊天）。修法：① 抽 SSIsMidZone() 只覆盖中间格（±0.115W，对齐聊天按钮 {174,1,82,48}）；② tap 手势加 delegate gestureRecognizerShouldBegin: 仅在中间格返回 YES，左右两格放行给系统原生按钮；③ 删除 hitTest 夺回分支（v1.24 已证明它对原生选中无用、却是穿透的副作用来源），中间格改由 tap 手势主动切 tab。保留 v1.24 位置守护、v1.23 掐长按手势、v1.22 硬屏蔽 + 复活守护。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，relayout=0 关闭底部重排，diag=0 关日志。单 dylib，TrollFools 注入。
+Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、收掉未开键盘那一排快捷功能、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.27.0 修复「广场滑到刷新态后聊天文字消失」并清理死代码、降低主线程开销。v1.26 日志实锤：三格重排全部正确、聊天 label 从 refresh 到 +3s 一直正常（txt=聊天 hid=0 a=1.00），但 [refresh+3s] dump 之后又冒出一次 hide publish button ⇒ Soul 在 3 秒后仍在动底栏。真凶：中间 SOTabAnimatedImageView（46x46，压在 0.5W，覆盖 y=-4~42，与聊天文字 y=34~47 重叠）此前只被「一次性隐藏」、没挂复活守护 ⇒ Soul 晚一点把它再放出就盖住聊天文字。修法：中间 SOTabAnimatedImageView 升级为 SSHardKillView + SSGuardAgainstRevive（硬屏蔽 + KVO 复活守护），一被显示即刻再杀；刷新态后的异步纠正点由 0.5/1.4/3/6s 四次精简为 0.6s/3s 两次。清理：删除整套从未触发的 KVO 位置守护 SSFrameGuard/SSGuardFrame（v1.24 日志证明 frame guard 一次没打印，纯属给多个视图白挂 KVO 观察者的开销）；SSNeutralizeDecorRecursive 增加 hidden 子树跳过以减少每次 layout 的整树递归。保留 v1.26 手势收窄（仅中间格切 tab）+ 删除 hitTest 夺回、v1.23 掐长按手势、v1.22 硬屏蔽 + 复活守护。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，relayout=0 关闭底部重排，diag=0 关日志。单 dylib，TrollFools 注入。
 Maintainer: huhansi
 Author: huhansi
 Section: Tweaks
