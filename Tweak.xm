@@ -1,6 +1,24 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.24.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.25.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.25.0：改为「主动切 tab」—— 根治「中间聊天按钮点不动 / 穿透」──
+//    v1.24 设备日志实锤三条（推翻了前几版的两个假设）：
+//      ① `TAKE-BACK` **打了 34 次**、`chat=UITabBarButton cf={{174,1},{82,48}} ctr=1`
+//         ⇒ 命中夺回**其实已经生效**（mid 的命中确实还给了聊天按钮）；
+//      ② 但老板实机**仍然点不动** ⇒ **UITabBar 的选中根本不看 hitTest 返回的是哪个按钮**
+//         （SOTabBar 方法表里没有 hitTest / touchesEnded / pointInside 重写，拦截在更下层）
+//         —— 「把命中还给按钮」这条路走到头也是无用功；
+//      ③ `frame guard` **一次都没打印** ⇒ Soul 从没动过按钮 center ⇒
+//         「按钮被挪走 ⇒ 中间点不动」这个假设**也是错的**（v1.24 的位置守护方向跑偏）。
+//    修法（不依赖 Soul 任何内部机制）：
+//      · 给 bar 装一个 `UITapGestureRecognizer`（手势识别器不看 hitTest 返回值，Soul 拦不住），
+//        落点在中间区 ⇒ 直接调 App 自己的切 tab API：
+//        `-[NewTabBarController selectTabWithType:isUpload:withExtension:]`（type 4 = 聊天），
+//        VC 取 `bar.tabbarViewController`，兜底从 window 里找 NewTabBarController。
+//      · `cancelsTouchesInView = YES`：由我们接管中间区点击，避免 Soul 抢去当「发布」。
+//      · hitTest 中间区判定放宽（y 覆盖凸起 ±30、x 放宽到 0.20W），保证 touch 落进 bar 子树。
+//    保留：v1.24 位置守护 + hitTest 夺回（无害）、v1.23 掐长按手势、v1.22 硬屏蔽 + 复活守护。
 //
 //  ── v1.24.0：位置守护（KVO 盯 center.x）—— 根治「刷新态后中间点不动 / 聊天字消失」──
 //    v1.23 设备日志实锤：`hitTest MID` 从未打印过 TAKE-BACK，即**夺回分支一次没进**
@@ -416,6 +434,72 @@ static void SSKillBarLongPress(UIView *barV) {
     }
 }
 
+#pragma mark - 主动切「聊天」tab（v1.25.0 正解）
+
+// v1.24 设备日志实锤（决定性的三条）：
+//   · `TAKE-BACK` 打了 34 次、`chat=UITabBarButton cf={{174,1},{82,48}} ctr=1`
+//     ⇒ **命中夺回其实已经生效**（把 mid 的命中成功还给了聊天按钮）；
+//   · 但老板实机**仍然点不动** ⇒ **UITabBar 的选中根本不看 hitTest 返回的是哪个按钮**
+//     （SOTabBar 方法表里没有 hitTest / touchesEnded / pointInside 重写，拦截在更下层）；
+//   · `frame guard` **一次都没打印** ⇒ Soul 从没动过按钮 center ⇒
+//     「按钮被挪走 ⇒ 中间点不动」这个假设**也是错的**（v1.24 的位置守护方向跑偏了）。
+// ⇒ 结论：**「把命中还给按钮」这条路走到头也是无用功**，必须**主动切 tab**。
+// 做法：给 bar 装一个 tap 手势（手势识别器不看 hitTest 返回值、Soul 也拦不住），
+// 落点在中间区就直接调用 App 自己的切 tab API（NewTabBarController 的
+// selectTabWithType:isUpload:withExtension:，type 4 = 聊天）。
+static void SSSwitchToChatTab(UIView *barV) {
+    SEL sel = NSSelectorFromString(@"selectTabWithType:isUpload:withExtension:");
+    id tvc = SSCall0(barV, @"tabbarViewController");      // SOTabBar 自带该指针
+    if (!tvc || ![tvc respondsToSelector:sel]) {          // 兜底：从 window 里找
+        UIViewController *root = barV.window.rootViewController;
+        if ([root isKindOfClass:NSClassFromString(@"NewTabBarController")]) tvc = root;
+        else {
+            for (UIViewController *c in root.childViewControllers) {
+                if ([c isKindOfClass:NSClassFromString(@"NewTabBarController")]) { tvc = c; break; }
+            }
+        }
+    }
+    if (tvc && [tvc respondsToSelector:sel]) {
+        typedef void (*SSSelTabFn)(id, SEL, NSInteger, BOOL, id);
+        ((SSSelTabFn)objc_msgSend)(tvc, sel, 4 /* = SSChatTabType，见后文常量 */, NO, nil);
+        SSLog(@"[tap] switch to CHAT tab via %@", NSStringFromClass([tvc class]));
+    } else {
+        SSLog(@"[tap] switch to CHAT tab FAILED (tvc=%@)", tvc ? NSStringFromClass([tvc class]) : @"nil");
+    }
+}
+
+@interface SSTabBarTapHandler : NSObject
+@end
+@implementation SSTabBarTapHandler
+- (void)onTap:(UITapGestureRecognizer *)g {
+    UIView *bar = g.view;
+    if (!bar) return;
+    CGFloat W = bar.bounds.size.width;
+    if (W <= 1.0) return;
+    CGPoint p = [g locationInView:bar];
+    if (fabs(p.x - W / 2.0) <= W * 0.20) {          // 中间区（含凸起，y 不设限）
+        SSLog(@"[tap] MID hit at (%.0f,%.0f)", p.x, p.y);
+        SSSwitchToChatTab(bar);
+    }
+}
+@end
+
+static void SSInstallTapGesture(UIView *barV) {
+    if (!barV) return;
+    static const void *kTapInstalledKey = &kTapInstalledKey;
+    if (objc_getAssociatedObject(barV, kTapInstalledKey)) return;
+    objc_setAssociatedObject(barV, kTapInstalledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    static SSTabBarTapHandler *h = nil;
+    if (!h) h = [SSTabBarTapHandler new];
+    UITapGestureRecognizer *tap =
+        [[UITapGestureRecognizer alloc] initWithTarget:h action:@selector(onTap:)];
+    tap.cancelsTouchesInView = YES;   // 中间区点击由我们接管 ⇒ 取消按钮/Soul 自己的中间逻辑，
+                                      // 保证最终结果是「切到聊天」而不是被 Soul 抢去当「发布」
+    tap.delaysTouchesEnded   = NO;
+    [barV addGestureRecognizer:tap];
+    SSLog(@"install tap gesture on tab bar (主动切聊天)");
+}
+
 #pragma mark - 底部栏：隐藏星球 / 发布
 
 static void SSApplyTabBarHiding(id bar) {
@@ -687,8 +771,8 @@ static UIView *hook_tabBarHitTest(id self, SEL _cmd, CGPoint p, UIEvent *e) {
     // ⚠️ 用几何（|x-0.5W| 判定）而非 CGRectContainsPoint(chat.frame)：因为 Soul 会把按钮
     //    挪走，缓存的 frame 可能已过期；几何判定与按钮当前位置无关，永远有效。
     // ⚠️ 与曾被否决的「返回 nil 穿透」方向相反：这里只夺回中间区，其它区域原样返回。
-    BOOL inMid = (W > 1.0 && p.y >= -8.0 && p.y <= H + 8.0 &&
-                  fabs(p.x - W / 2.0) <= W * 0.17);
+    BOOL inMid = (W > 1.0 && p.y >= -30.0 && p.y <= H + 30.0 &&
+                  fabs(p.x - W / 2.0) <= W * 0.20);
     if (inMid && kRelayoutTabBar) {
         UIView *chat = SSChatButton(barV);
         static int gMidDumps = 0;
@@ -784,6 +868,9 @@ static void SSRelayoutTabBar(id bar) {
         if (!btns[3].hidden) SSGuardFrame(btns[3], W * 0.5);
         if (!btns[4].hidden) SSGuardFrame(btns[4], W * (5.0 / 6.0));
     }
+
+    // ★ 主动切「聊天」tab：装 tap 手势（v1.25.0 正解，见上方注释）
+    SSInstallTapGesture(barV);
 }
 
 #pragma mark - SOTabBar hooks
@@ -1130,7 +1217,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
 
-        SSLog(@"=== SoulSlim v1.24.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.25.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d diag=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kDiag);

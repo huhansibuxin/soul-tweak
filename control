@@ -1,8 +1,8 @@
 Package: com.huhansi.soulslim
 Name: SoulSlim
-Version: 1.24.0
+Version: 1.25.0
 Architecture: iphoneos-arm64
-Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、收掉未开键盘那一排快捷功能、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.24.0 位置守护（KVO 盯 center.x）—— 根治「刷新态后中间点不动 / 聊天字消失」。v1.23 日志实锤：夺回分支从未触发（TAKE-BACK 未打印），而 dump[refresh]/[+0.5s]/[+1.4s] 三次快照底栏都正常、且 [refresh+1.4s] 之后又冒一次 hide publish button (idx2) ⇒ Soul 在 1.4s 之后还有异步重布局，把已摆到 1/6·1/2·5/6 的按钮/图标覆盖回原位（按钮被挪走 ⇒ 中间没按钮 ⇒ 点不动、聊天两字跑到别处；图标留新位 ⇒ 文字与图标错位）。修法：① 新增 SSFrameGuard（KVO 盯 center.x，单例观察者 + 关联对象去重）—— 谁来改何时改、一偏离即刻拨回，拨回后位置已对自动收敛无死循环；挂了三个按钮 + 三个图标。② hitTest 夺回改几何判定（|x-0.5W|，不依赖可能已过期的按钮 frame），聊天按钮识别加序号兜底（btns[3]）保证 chat 永不为 nil，找不到也绝不返回 nil（返回 nil 会穿透到内容层）。③ 刷新态后异步纠正点由 0.5/1.4s 扩到 0.5/1.4/3/6s。v1.22 硬屏蔽 + 复活守护、v1.23 掐长按手势全部保留。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，relayout=0 关闭底部重排与命中夺回，diag=0 关日志。单 dylib，TrollFools 注入。
+Description: SOUL 精简：隐藏底部「星球」「发布瞬间」、移除聊天输入栏 AI 灯泡、关闭输入联想表情、收掉未开键盘那一排快捷功能、底部重排为 广场/聊天/自己 平均分布、首页默认落聊天页，并禁用单聊页「右滑进入对方空间」。v1.25.0 改为「主动切 tab」—— 根治中间聊天按钮点不动/穿透。v1.24 日志实锤三条：① TAKE-BACK 打了 34 次、chat=UITabBarButton ctr=1 ⇒ 命中夺回其实已生效；② 但实机仍点不动 ⇒ UITabBar 的选中根本不看 hitTest 返回哪个按钮（SOTabBar 方法表无 hitTest/touchesEnded/pointInside 重写，拦截在更下层），把命中还给按钮这条路走到头也是无用功；③ frame guard 一次没打印 ⇒ Soul 从没动过按钮位置，「按钮被挪走」的假设也是错的。修法（不依赖 Soul 任何内部机制）：给 bar 装 UITapGestureRecognizer（手势识别器不看 hitTest 返回值），落点在中间区就直接调 App 自己的切 tab API：-[NewTabBarController selectTabWithType:isUpload:withExtension:]（type 4 = 聊天），VC 取 bar.tabbarViewController，兜底从 window 找 NewTabBarController；cancelsTouchesInView=YES 由我们接管中间区点击，避免 Soul 抢去当发布；hitTest 中间区判定放宽（y 覆盖凸起 ±30、x 放宽到 0.20W）。保留 v1.24 位置守护 + hitTest 夺回、v1.23 掐长按手势、v1.22 硬屏蔽 + 复活守护。cfg：home_swipe=0 恢复右滑进空间，default_chat=0 回到默认落广场，relayout=0 关闭底部重排与夺回，diag=0 关日志。单 dylib，TrollFools 注入。
 Maintainer: huhansi
 Author: huhansi
 Section: Tweaks
