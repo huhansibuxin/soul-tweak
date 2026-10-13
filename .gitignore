@@ -3,3 +3,5 @@ obj/
 packages/
 *.deb
 dist/
+dist_dl/
+build.log
