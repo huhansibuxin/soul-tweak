@@ -1,15 +1,35 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.11.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.12.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.12.0：加「会话列表加载链」运行时探针 + 把启动劫持拆成可独立开关 ──
+//  现象：v1.11.0 首帧确实直接落聊天页（不再闪广场），但**多数重启后列表空白**，
+//        偶发一次能加载出完整列表 ⇒ 像竞态。
+//  已排除：dump 里聊天页 pager（SOChatTabHScrollView）形态在 v1.10.0（列表正常）
+//        与 v1.11.0（列表空白）**完全一致**（唯一页容器建在 x=430 且为空），
+//        说明那个空容器根本不是会话列表，之前的观察点无效。
+//  新探针：直接 hook 会话列表 VC / 聊天 Tab VC 的生命周期与加载方法，打印：
+//      -[SOChatTabViewController  viewDidLoad/viewWillAppear:/viewDidAppear:/
+//                                  viewWillDisappear:/viewDidDisappear:/
+//                                  changeToChatTab/clickChatTab]
+//      -[SOChatListViewController viewDidLoad/viewWillAppear:/viewDidAppear:/
+//                                  viewWillDisappear:/initData/
+//                                  _loadConversationList/_updateTableView/
+//                                  _fetchConversationsWithPageIndex:]
+//   每条打印 实例指针 + view.frame + subviews 数 + 子孙里第一个 UITableView 的
+//   numberOfSections / 每 section 行数 / contentOffset。⇒ 直接判定「列表有没有行」。
+//  劫持隔离开关（cfg，缺省见下）：
+//     hj_setsel    (默认 0) 启动窗内是否改写 -[UITabBarController setSelectedIndex:]
+//     hj_seltype   (默认 1) 启动窗内是否改写 -[NewTabBarController selectTabWithType:...]
+//     hj_fallback  (默认 0) 窗口关闭后是否再用正规入口补切一次
+//     hj_window    (默认 2.5) 劫持窗秒数
+//   一次构建即可通过 cfg 逐项二分，定位「哪一句劫持破坏了列表加载」。
 //
 //  ───── v1.11.0：不加载广场、直接落聊天页（启动窗内劫持 App 自己的 tab 选择）─────
 //  v1.10.0 用「延迟 2s 再切」会先看到广场、再跳一下到聊天。要的是「完全不出现广场」。
 //  做法：在 -[NewTabBarController viewDidLoad] 时打开一个 2.5s 的「劫持窗」，
-//  窗口内把 App 自己的任何一次 tab 选择改写成聊天页：
-//      -[UITabBarController setSelectedIndex:]                     （裸设也拦）
-//      -[NewTabBarController selectTabWithType:isUpload:withExtension:]
+//  窗口内把 App 自己的任何一次 tab 选择改写成聊天页。
 //  => App 第一次决定落哪个 tab 时就已经是聊天页，首帧即聊天，无跳变。
-//  窗口关闭后若仍不在聊天页，再用正规入口补切一次（兜底）。
 //  另修：底部按钮改用「序号」定位（0 星球 / 1 广场 / 2 发布 / 3 聊天 / 4 自己）——
 //  原来按 label 文本匹配，双击广场刷新时 App 会把该 tab 文案临时改成「刷新」，
 //  匹配不到就不重排，于是那个按钮跑位。序号法不受文案变化影响。
@@ -95,6 +115,12 @@ static BOOL kRelayoutTabBar = YES;
 static BOOL kDefaultToChat  = YES;
 static BOOL kVerboseLog     = YES;
 static BOOL kDiag           = YES;
+
+// v1.12.0 劫持隔离开关（用于二分定位「哪一句劫持破坏了会话列表加载」）
+static BOOL     kHjSetSel    = NO;   // 是否改写 setSelectedIndex:（默认关 —— 疑似有害）
+static BOOL     kHjSelType   = YES;  // 是否改写 selectTabWithType:（默认开 —— App 正规入口）
+static BOOL     kHjFallback  = NO;   // 窗口关闭后是否补切一次（默认关 —— 疑似二次切换有害）
+static double   kHjWindow    = 2.5;  // 劫持窗秒数
 
 // aigc 子开关（v1.7.0，用于精确定位是哪一句干掉聊天记录）
 static BOOL kAigcGet        = YES;  // 覆盖 getter showAIGCChatTopicBtn -> NO（已证与聊天记录无关，恢复）
@@ -382,8 +408,9 @@ static void SSHijackClose(void) {
 static void SSHijackOpen(void) {
     if (!kDefaultToChat || gHijackOn) return;
     gHijackOn = YES;
-    SSLog(@"default_chat: hijack window OPEN (2.5s)");
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    SSLog(@"default_chat: hijack window OPEN (%.1fs) [setsel=%d seltype=%d fallback=%d]",
+          kHjWindow, kHjSetSel, kHjSelType, kHjFallback);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kHjWindow * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         SSHijackClose();
     });
 }
@@ -391,23 +418,26 @@ static void SSHijackOpen(void) {
 // 拦 App 的裸设：-[UITabBarController setSelectedIndex:]（仅对本 App 的 tab 控制器生效）
 static void (*orig_setSelectedIndex)(id, SEL, NSInteger);
 static void hook_setSelectedIndex(id self, SEL _cmd, NSInteger idx) {
-    if (kDefaultToChat && gHijackOn && idx != SSChatTabIndex &&
+    if (kDefaultToChat && gHijackOn && kHjSetSel && idx != SSChatTabIndex &&
         [self isKindOfClass:NSClassFromString(@"NewTabBarController")]) {
         SSLog(@"hijack setSelectedIndex %ld -> %ld", (long)idx, (long)SSChatTabIndex);
         orig_setSelectedIndex(self, _cmd, SSChatTabIndex);
         return;
     }
+    if (kDiag && [self isKindOfClass:NSClassFromString(@"NewTabBarController")])
+        SSLog(@"passthru setSelectedIndex %ld (hijack=%d setsel=%d)", (long)idx, gHijackOn, kHjSetSel);
     orig_setSelectedIndex(self, _cmd, idx);
 }
 
 // 拦 App 的正规入口：-[NewTabBarController selectTabWithType:isUpload:withExtension:]
 static void (*orig_hijackSelTab)(id, SEL, NSInteger, BOOL, id);
 static void hook_hijackSelTab(id self, SEL _cmd, NSInteger type, BOOL up, id ext) {
-    if (kDefaultToChat && gHijackOn && type != SSChatTabType) {
+    if (kDefaultToChat && gHijackOn && kHjSelType && type != SSChatTabType) {
         SSLog(@"hijack selectTabWithType %ld -> %ld", (long)type, (long)SSChatTabType);
         orig_hijackSelTab(self, _cmd, SSChatTabType, up, ext);
         return;
     }
+    SSLog(@"passthru selectTabWithType %ld (hijack=%d seltype=%d)", (long)type, gHijackOn, kHjSelType);
     orig_hijackSelTab(self, _cmd, type, up, ext);
 }
 
@@ -439,10 +469,10 @@ static void hook_tabCtrlViewDidAppear(id self, SEL _cmd, BOOL animated) {
 
     // ★ v1.11.0：不再「延迟切换」，靠 viewDidLoad 打开的劫持窗 —— App 第一次决定
     //   落哪个 tab 时就被改写成聊天页，首帧即聊天，不会先亮广场再跳。
-    //   这里只兜底：劫持窗关闭后若仍不在聊天页，用正规入口补切一次。
+    //   v1.12.0：兜底补切改为受 kHjFallback 控制（默认关，疑似二次切换有害）。
     __block id c = self;
-    if (kDefaultToChat) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    if (kDefaultToChat && kHjFallback) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((kHjWindow + 0.3) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             SSHijackClose();
             UITabBarController *tc = (UITabBarController *)c;
             if ([tc isKindOfClass:[UITabBarController class]] && tc.selectedIndex != SSChatTabIndex) {
@@ -455,14 +485,14 @@ static void hook_tabCtrlViewDidAppear(id self, SEL _cmd, BOOL animated) {
     static BOOL scheduled = NO;
     if (!scheduled && kDiag) {
         scheduled = YES;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            SSLogTabVCs(c);
-            SSRunLayoutDump(@"2.5s");
-        });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            SSLogTabVCs(c);
-            SSRunLayoutDump(@"6.0s");
-        });
+        NSArray *times = @[@1.2, @2.5, @4.0, @6.0];
+        for (NSNumber *t in times) {
+            NSString *tag = [t stringValue];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                SSLogTabVCs(c);
+                SSRunLayoutDump(tag);
+            });
+        }
     }
 }
 
@@ -477,6 +507,83 @@ static void hook_tabCtrlDidSelectVC(id self, SEL _cmd, UITabBarController *tbc, 
         SSRunLayoutDump([NSString stringWithFormat:@"after_sel_%ld", (long)idx]);
     });
 }
+
+#pragma mark - v1.12.0 会话列表加载链探针
+
+// 找到 view 子树里第一个 UITableView
+static UITableView *SSFindTableIn(UIView *v, int depth) {
+    if (!v || depth > 40) return nil;
+    if ([v isKindOfClass:[UITableView class]]) return (UITableView *)v;
+    for (UIView *s in v.subviews) {
+        UITableView *t = SSFindTableIn(s, depth + 1);
+        if (t) return t;
+    }
+    return nil;
+}
+
+static NSString *SSRowSummary(UITableView *tv) {
+    if (!tv) return @"table=-";
+    NSInteger secs = [tv numberOfSections];
+    NSMutableString *r = [NSMutableString string];
+    NSInteger total = 0;
+    for (NSInteger i = 0; i < secs && i < 5; i++) {
+        NSInteger n = [tv numberOfRowsInSection:i];
+        total += n;
+        [r appendFormat:@"%ld,", (long)n];
+    }
+    return [NSString stringWithFormat:@"table=%@ sv=%lu secs=%ld rows=[%@] total=%ld off=%.0f",
+            NSStringFromClass([tv class]), (unsigned long)tv.subviews.count,
+            (long)secs, r, (long)total, tv.contentOffset.y];
+}
+
+// 打印一个 VC 的身份 + 其 view 里第一个 UITableView 的行数（判定「列表有没有行」）
+// 注意：只在 view 已加载时读取，避免在非 view 方法里提前触发 loadView 扰动被观测对象。
+static void SSLogVC(NSString *tag, id vc) {
+    if (!kDiag) return;
+    if (![vc isKindOfClass:[UIViewController class]]) { SSLog(@"[vc] %@ <not VC>", tag); return; }
+    UIViewController *c = (UIViewController *)vc;
+    if (![c isViewLoaded]) { SSLog(@"[vc] %@ %p %@ view=NOT_LOADED", tag, c, NSStringFromClass([c class])); return; }
+    UIView *v = c.view;
+    UITableView *tv = SSFindTableIn(v, 0);
+    SSLog(@"[vc] %@ %p %@ view=(%.0f,%.0f,%.0f,%.0f) svc=%lu | %@",
+          tag, c, NSStringFromClass([c class]),
+          v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height,
+          (unsigned long)v.subviews.count, SSRowSummary(tv));
+}
+
+// —— SOChatTabViewController（聊天 Tab 根 VC）——
+static void (*orig_ctvc_viewDidLoad)(id, SEL);
+static void hook_ctvc_viewDidLoad(id s, SEL c) { orig_ctvc_viewDidLoad(s, c); SSLogVC(@"SOChatTabVC viewDidLoad", s); }
+static void (*orig_ctvc_viewWillAppear)(id, SEL, BOOL);
+static void hook_ctvc_viewWillAppear(id s, SEL c, BOOL a) { orig_ctvc_viewWillAppear(s, c, a); SSLogVC(@"SOChatTabVC viewWillAppear", s); }
+static void (*orig_ctvc_viewDidAppear)(id, SEL, BOOL);
+static void hook_ctvc_viewDidAppear(id s, SEL c, BOOL a) { orig_ctvc_viewDidAppear(s, c, a); SSLogVC(@"SOChatTabVC viewDidAppear", s); }
+static void (*orig_ctvc_viewWillDisappear)(id, SEL, BOOL);
+static void hook_ctvc_viewWillDisappear(id s, SEL c, BOOL a) { orig_ctvc_viewWillDisappear(s, c, a); SSLogVC(@"SOChatTabVC viewWillDisappear", s); }
+static void (*orig_ctvc_viewDidDisappear)(id, SEL, BOOL);
+static void hook_ctvc_viewDidDisappear(id s, SEL c, BOOL a) { orig_ctvc_viewDidDisappear(s, c, a); SSLogVC(@"SOChatTabVC viewDidDisappear", s); }
+static void (*orig_ctvc_changeToChatTab)(id, SEL);
+static void hook_ctvc_changeToChatTab(id s, SEL c) { SSLogVC(@"SOChatTabVC changeToChatTab ->", s); orig_ctvc_changeToChatTab(s, c); }
+static void (*orig_ctvc_clickChatTab)(id, SEL);
+static void hook_ctvc_clickChatTab(id s, SEL c) { SSLogVC(@"SOChatTabVC clickChatTab ->", s); orig_ctvc_clickChatTab(s, c); }
+
+// —— SOChatListViewController（会话列表 VC）——
+static void (*orig_clvc_viewDidLoad)(id, SEL);
+static void hook_clvc_viewDidLoad(id s, SEL c) { orig_clvc_viewDidLoad(s, c); SSLogVC(@"SOChatListVC viewDidLoad", s); }
+static void (*orig_clvc_viewWillAppear)(id, SEL, BOOL);
+static void hook_clvc_viewWillAppear(id s, SEL c, BOOL a) { orig_clvc_viewWillAppear(s, c, a); SSLogVC(@"SOChatListVC viewWillAppear", s); }
+static void (*orig_clvc_viewDidAppear)(id, SEL, BOOL);
+static void hook_clvc_viewDidAppear(id s, SEL c, BOOL a) { orig_clvc_viewDidAppear(s, c, a); SSLogVC(@"SOChatListVC viewDidAppear", s); }
+static void (*orig_clvc_viewWillDisappear)(id, SEL, BOOL);
+static void hook_clvc_viewWillDisappear(id s, SEL c, BOOL a) { orig_clvc_viewWillDisappear(s, c, a); SSLogVC(@"SOChatListVC viewWillDisappear", s); }
+static void (*orig_clvc_initData)(id, SEL);
+static void hook_clvc_initData(id s, SEL c) { SSLogVC(@"SOChatListVC initData ->", s); orig_clvc_initData(s, c); SSLogVC(@"SOChatListVC initData <-", s); }
+static void (*orig_clvc_loadConvList)(id, SEL);
+static void hook_clvc_loadConvList(id s, SEL c) { SSLogVC(@"SOChatListVC _loadConversationList ->", s); orig_clvc_loadConvList(s, c); SSLogVC(@"SOChatListVC _loadConversationList <-", s); }
+static void (*orig_clvc_updateTableView)(id, SEL);
+static void hook_clvc_updateTableView(id s, SEL c) { orig_clvc_updateTableView(s, c); SSLogVC(@"SOChatListVC _updateTableView", s); }
+static void (*orig_clvc_fetchConv)(id, SEL, NSInteger);
+static void hook_clvc_fetchConv(id s, SEL c, NSInteger page) { SSLogVC([NSString stringWithFormat:@"SOChatListVC _fetchConversations page=%ld ->", (long)page], s); orig_clvc_fetchConv(s, c, page); SSLogVC(@"SOChatListVC _fetchConversations <-", s); }
 
 #pragma mark - SOInputBar hooks（AI 灯泡）
 
@@ -565,12 +672,21 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcSet        = SSFlag(@"aigc_set",     YES);
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
+        // v1.12.0 劫持隔离
+        kHjSetSel       = SSFlag(@"hj_setsel",    NO);
+        kHjSelType      = SSFlag(@"hj_seltype",   YES);
+        kHjFallback     = SSFlag(@"hj_fallback",  NO);
+        {
+            id w = SSFlags()[@"hj_window"];
+            if (w) kHjWindow = [w doubleValue];
+        }
 
-        SSLog(@"=== SoulSlim v1.11.0 loaded (pid=%d) ===", getpid());
-        SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d diag=%d | aigc_get=%d aigc_set=%d aigc_hide=%d aigc_action=%d",
+        SSLog(@"=== SoulSlim v1.12.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d diag=%d | aigc_get=%d aigc_set=%d aigc_hide=%d aigc_action=%d | hj_setsel=%d hj_seltype=%d hj_fallback=%d hj_window=%.1f",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kDiag,
-              kAigcGet, kAigcSet, kAigcHide, kAigcAction);
+              kAigcGet, kAigcSet, kAigcHide, kAigcAction,
+              kHjSetSel, kHjSelType, kHjFallback, kHjWindow);
 
         Class tabBar = SSClass(@"SOTabBar");
         SSHook(tabBar, @"_setupTabBarLottieItems", (IMP)&hook_setupTabBarLottieItems, (IMP *)&orig_setupTabBarLottieItems);
@@ -607,5 +723,25 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
 
         Class topFuncView = SSClass(@"SAKeyboardTopFuncListView");
         SSHook(topFuncView, @"layoutSubviews", (IMP)&hook_topFuncList_layoutSubviews, (IMP *)&orig_topFuncList_layoutSubviews);
+
+        // ---- v1.12.0：会话列表加载链探针 ----
+        Class ctvc = SSClass(@"SOChatTabViewController");
+        SSHook(ctvc, @"viewDidLoad",          (IMP)&hook_ctvc_viewDidLoad,          (IMP *)&orig_ctvc_viewDidLoad);
+        SSHook(ctvc, @"viewWillAppear:",      (IMP)&hook_ctvc_viewWillAppear,      (IMP *)&orig_ctvc_viewWillAppear);
+        SSHook(ctvc, @"viewDidAppear:",       (IMP)&hook_ctvc_viewDidAppear,       (IMP *)&orig_ctvc_viewDidAppear);
+        SSHook(ctvc, @"viewWillDisappear:",   (IMP)&hook_ctvc_viewWillDisappear,   (IMP *)&orig_ctvc_viewWillDisappear);
+        SSHook(ctvc, @"viewDidDisappear:",    (IMP)&hook_ctvc_viewDidDisappear,    (IMP *)&orig_ctvc_viewDidDisappear);
+        SSHook(ctvc, @"changeToChatTab",      (IMP)&hook_ctvc_changeToChatTab,     (IMP *)&orig_ctvc_changeToChatTab);
+        SSHook(ctvc, @"clickChatTab",         (IMP)&hook_ctvc_clickChatTab,        (IMP *)&orig_ctvc_clickChatTab);
+
+        Class clvc = SSClass(@"SOChatListViewController");
+        SSHook(clvc, @"viewDidLoad",          (IMP)&hook_clvc_viewDidLoad,         (IMP *)&orig_clvc_viewDidLoad);
+        SSHook(clvc, @"viewWillAppear:",      (IMP)&hook_clvc_viewWillAppear,      (IMP *)&orig_clvc_viewWillAppear);
+        SSHook(clvc, @"viewDidAppear:",       (IMP)&hook_clvc_viewDidAppear,       (IMP *)&orig_clvc_viewDidAppear);
+        SSHook(clvc, @"viewWillDisappear:",   (IMP)&hook_clvc_viewWillDisappear,   (IMP *)&orig_clvc_viewWillDisappear);
+        SSHook(clvc, @"initData",             (IMP)&hook_clvc_initData,            (IMP *)&orig_clvc_initData);
+        SSHook(clvc, @"_loadConversationList",(IMP)&hook_clvc_loadConvList,        (IMP *)&orig_clvc_loadConvList);
+        SSHook(clvc, @"_updateTableView",     (IMP)&hook_clvc_updateTableView,     (IMP *)&orig_clvc_updateTableView);
+        SSHook(clvc, @"_fetchConversationsWithPageIndex:", (IMP)&hook_clvc_fetchConv, (IMP *)&orig_clvc_fetchConv);
     }
 }
