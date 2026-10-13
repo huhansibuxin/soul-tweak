@@ -80,7 +80,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: SoulSlim-dylib
-          path: .theos/_/Library/MobileSubstrate/DynamicLibraries/SoulSlim.dylib
+          path: .theos/_/**/SoulSlim.dylib
 
       - name: Upload deb
         if: success()
