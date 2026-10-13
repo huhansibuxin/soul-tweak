@@ -153,9 +153,10 @@ static void SSRelayoutTabBar(id bar) {
         SSFindTextViews(barV, t, one);
         [labels addObject:one];
     }
-    if (labels[0].count == 0 || labels[1].count == 0 || labels[2].count == 0) {
+    NSArray *l0 = labels[0], *l1 = labels[1], *l2 = labels[2];
+    if (l0.count == 0 || l1.count == 0 || l2.count == 0) {
         SSLog(@"relayout skipped: labels not found (广场=%lu 聊天=%lu 自己=%lu)",
-              (unsigned long)labels[0].count, (unsigned long)labels[1].count, (unsigned long)labels[2].count);
+              (unsigned long)l0.count, (unsigned long)l1.count, (unsigned long)l2.count);
         return;
     }
 
@@ -168,10 +169,12 @@ static void SSRelayoutTabBar(id bar) {
         @[SSCall0(bar, @"userItem"),        SSCall0(bar, @"headPortraitView")],        // 自己
     ];
 
+    NSArray *allLabels = @[l0, l1, l2];
     for (int i = 0; i < 3; i++) {
+        NSArray *grp = allLabels[i];
         // 标签：全部同名 label 一起移动
-        CGFloat oldX = ((UIView *)labels[i][0]).center.x;
-        for (id lv in labels[i]) {
+        CGFloat oldX = ((UIView *)grp[0]).center.x;
+        for (id lv in grp) {
             SSLog(@"relayout label %@ : x %.1f -> %.1f", titles[i], ((UIView *)lv).center.x, targetX[i]);
             SSMoveCenterX(lv, targetX[i]);
         }
