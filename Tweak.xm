@@ -1,6 +1,6 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.4.0  (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.4.1  (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
 //  功能：
 //   1) 底部栏「星球」      —— 隐藏真正的 UITabBarButton(星球)
@@ -12,20 +12,25 @@
 //   6) 底部重排：广场(1/6) / 聊天(1/2) / 自己(5/6) 平均分布
 //   7) 默认进入「聊天」页（原来默认是「广场」）
 //
-//  v1.4.0 修正（依据设备运行日志的真实命中）：
-//   * 【修 bug】v1.3 把 SOPrivateChatViewController 的 setupTopFuncListView /
-//     topFuncListViewIsShow 等一并拦截，导致 App 无法正常走
-//     changeDisplayUIFrameWhenTopFuncListViewChange:tableFrame: -> setCosTableViewHeightChange:
-//     -> updateDisplayUIFrame:/scrollToBottomWithAnimated: 这条**聊天消息表格布局链路**，
-//     表现为"聊天消息被干掉"。本版把 VC 侧 hook 全部撤掉。
-//   * 功能条改为**零逻辑侵入**：只把 SAKeyboardTopFuncListView 的数据源喂空
-//     （App 认为它照常在，布局链路完全正常），另在 layoutSubviews 兜底隐藏残留 cell。
+//  v1.4.1 修正（依据 v1.3.0 / v1.4.0 两版运行日志的差异比对）：
+//   * 【真·根因】"聊天消息被干掉"= `SAKeyboardTopFuncListView.setFuncList:` 喂空数组。
+//     v1.2.0 没有这个 hook ⇒ 没症状；v1.3.0(VC侧block + setFuncList + setHidden) 与
+//     v1.4.0(仅 setFuncList) 都有 ⇒ 两版唯一共有的聊天相关 hook 就是它。
+//     App 在 changeDisplayUIFrameWhenTopFuncListViewChange:tableFrame: 里用
+//     [keyboardTopFuncListView viewHeight] -> setCosTableViewHeightChange:
+//     -> updateDisplayUIFrame:/scrollToBottomWithAnimated: 计算并调整**聊天消息表格**；
+//     数据被喂空后这条链算错，消息被顶出可视区。
+//   * 现在**完全不动数据**：改为 hook `viewHeight` 返回 0 + 布局后自身高度压 0。
+//     那排功能高度归零（不占位），聊天表格按"无功能条"正常布局。
+//
+//  v1.4.0 修正：
+//   * 撤销 SOPrivateChatViewController 侧 topFunc 拦截（那步是误判，真凶见上）。
 //   * 删除全部"从未命中"的冗余 hook：
 //       NewTabBarController: planetItemSingleTapped / presentPublishPage /
 //         tabBarPublishTabDidclicked: / getPublishButtonView / tabBarController:shouldSelectViewController:
 //       SOTabBar: updateUI / updateLottieTabBarItem / setFirstItem_select:(unselect:) / setPublishItem:
-//       （这些在运行日志里一次都没命中；星球/发布靠 layoutSubviews 直接隐藏 UITabBarButton 已足够）
-//   * 删除视图树 dump 相关辅助代码（使命已完成）。
+//       （星球/发布靠 layoutSubviews 直接隐藏 UITabBarButton 已足够）
+//   * 删除视图树 dump 相关辅助代码。
 // ============================================================================
 
 #import <Foundation/Foundation.h>
@@ -284,9 +289,9 @@ static void hook_gcKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc)
 static void (*orig_vrKb_request)(id, SEL, id);
 static void hook_vrKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc) return; orig_vrKb_request(self, _cmd, text); }
 
-#pragma mark - 快捷功能条 hooks（★ 未开键盘时那一排功能：零逻辑侵入）
+#pragma mark - 快捷功能条 hooks（★ 未开键盘时那一排功能：零逻辑侵入 + 高度归零）
 
-// 递归隐藏功能条里的 cell（兜底：万一数据没走 setter）
+// 递归隐藏功能条里的 cell（兜底）
 static void SSHideTopFuncCells(UIView *v) {
     for (UIView *sv in v.subviews) {
         if ([NSStringFromClass([sv class]) containsString:@"TopFuncListCell"]) {
@@ -297,17 +302,28 @@ static void SSHideTopFuncCells(UIView *v) {
     }
 }
 
-// 只把数据源喂空：App 仍认为功能条在（布局链路完全正常），但没有任何条目
-static void (*orig_topFuncList_setFuncList)(id, SEL, id);
-static void hook_topFuncList_setFuncList(id self, SEL _cmd, id list) {
-    orig_topFuncList_setFuncList(self, _cmd, kHideTopFunc ? @[] : list);
+// ★ 高度归零：App 在 changeDisplayUIFrameWhenTopFuncListViewChange:tableFrame: 里
+//   用 [keyboardTopFuncListView viewHeight] 去算**聊天消息表格**的高度，
+//   返回 0 ⇒ 那排不占位，且聊天表格按"无功能条"正常布局（v1.4.0 喂空数据就是这个环节出的错）。
+static CGFloat (*orig_topFunc_viewHeight)(id, SEL);
+static CGFloat hook_topFunc_viewHeight(id self, SEL _cmd) {
+    if (kHideTopFunc) {
+        static BOOL once = NO;
+        if (!once) { once = YES; SSLog(@"topFunc viewHeight -> 0 (高度归零)"); }
+        return 0.0;
+    }
+    return orig_topFunc_viewHeight(self, _cmd);
 }
 
-// 兜底：布局后隐藏残留 cell
+// 布局后：隐藏 cell + 自身高度压 0（防 AutoLayout 约束把高度顶回来）
 static void (*orig_topFuncList_layoutSubviews)(id, SEL);
 static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
     orig_topFuncList_layoutSubviews(self, _cmd);
-    if (kHideTopFunc) SSHideTopFuncCells((UIView *)self);
+    if (!kHideTopFunc) return;
+    SSHideTopFuncCells((UIView *)self);
+    UIView *v = (UIView *)self;
+    CGRect f = v.frame;
+    if (f.size.height > 0.5) { f.size.height = 0.0; v.frame = f; }
 }
 
 #pragma mark - 装载
@@ -326,7 +342,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
 
 %ctor {
     @autoreleasepool {
-        SSLog(@"=== SoulSlim v1.4.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.4.1 loaded (pid=%d) ===", getpid());
 
         // ---- 底部栏（唯一入口：layoutSubviews 每次布局后重压）----
         Class tabBar = SSClass(@"SOTabBar");
@@ -356,9 +372,9 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(SSClass(@"SOGCChatKeyBoardView"),    @"requestEmojiAssociateWithText:", (IMP)&hook_gcKb_request, (IMP *)&orig_gcKb_request);
         SSHook(SSClass(@"SOVoiceRoomKeyboardView"), @"requestEmojiAssociateWithText:", (IMP)&hook_vrKb_request, (IMP *)&orig_vrKb_request);
 
-        // ---- 未开键盘时那一排功能（零逻辑侵入：只喂空数据 + 兜底隐藏 cell）----
+        // ---- 未开键盘时那一排功能（零逻辑侵入 + 高度归零）----
         Class topFuncView = SSClass(@"SAKeyboardTopFuncListView");
-        SSHook(topFuncView, @"setFuncList:",   (IMP)&hook_topFuncList_setFuncList,      (IMP *)&orig_topFuncList_setFuncList);
-        SSHook(topFuncView, @"layoutSubviews", (IMP)&hook_topFuncList_layoutSubviews,   (IMP *)&orig_topFuncList_layoutSubviews);
+        SSHook(topFuncView, @"viewHeight",     (IMP)&hook_topFunc_viewHeight,         (IMP *)&orig_topFunc_viewHeight);
+        SSHook(topFuncView, @"layoutSubviews", (IMP)&hook_topFuncList_layoutSubviews, (IMP *)&orig_topFuncList_layoutSubviews);
     }
 }
