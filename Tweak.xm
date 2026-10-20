@@ -1,6 +1,6 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.31.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.31.1 (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
 //  ── v1.31.0：新增「私聊打开自动弹键盘」（TrollFools 注入 App，无条件生效，无开关）──
 //    【需求】仿 wctweak 的「进入聊天自动呼出键盘」，做成所有私聊（SOPrivateChatViewController）
@@ -8,8 +8,12 @@
 //    【实现】Soul 自己就有现成入口 `-[SOPrivateChatViewController popupKeyBoard]`：反汇编确认
 //      其内部 = 把主窗口设为 key/visible + `[keyBoardViewVC becomeFirstResponder]`。直接复用它，
 //      不自己猜输入框属性（避免版本升级后属性名/层级变动失效）。
-//      · 触发点：`hook_pcViewWillAppear` 末尾 `dispatch_async` 下一帧调用，避免与 push 转场抢帧；
-//        幂等（已是首响应者则无副作用）；离场 / 未上屏 / 正在 dismiss 一律早退，绝不误弹。
+//      · 触发点：`hook_pcViewDidAppear` 末尾 `dispatch_after` 一小段延迟后调用
+//        （v1.31.1 修复双弹：原先在 `viewWillAppear` 下一帧弹，彼时 push 转场未结束、聊天栏
+//        /inputAccessoryView 容器还没上屏 ⇒ 先弹「裸键盘」，等聊天栏挂上窗口 iOS 又把这次
+//        first responder 带聊天栏重渲染一遍 ⇒ 双弹。挪到 viewDidAppear + 延迟，等聊天栏真正
+//        上屏后再弹一次，单次干净）。
+//      · 幂等（已是首响应者则无副作用）；离场 / 未上屏 / 正在 dismiss 一律早退，绝不误弹。
 //      · 只 hook `popupKeyBoard` 这个**无参、无私有签名**的公开入口；不去碰它内部的
 //        `keyboardWillShow:` / `keyBoardViewVC` 之类（class-dump 常把标量参数写成 id ⇒ ARC retain 崩溃）。
 //      · 排查时 `log=1` 看 `auto_keyboard:` 那条。
@@ -1264,11 +1268,12 @@ static void SSDisableHomeSwipe(id vc) {
                  (long)n, NSStringFromClass([vc class]));
 }
 
-// ── 私聊打开自动弹键盘（v1.31.0）──
-// 仿 wctweak 的「进入聊天自动呼出键盘」：进私聊页 → 下一帧让输入框成为第一响应者，
-// 键盘随页面一起升起。Soul 自己就有现成入口 `-[SOPrivateChatViewController popupKeyBoard]`：
-// 反汇编确认其内部 = 把主窗口设为 key/visible + `[keyBoardViewVC becomeFirstResponder]`，
-// 直接复用它，不再自己猜输入框属性（避免版本升级后属性名/层级变动失效）。
+// ── 私聊打开自动弹键盘（v1.31.0 新增，v1.31.1 修复双弹）──
+// 仿 wctweak 的「进入聊天自动呼出键盘」：进私聊页 → 等聊天栏（inputAccessoryView 容器）
+// 真正上屏后再让输入框成为第一响应者，键盘随聊天栏一起干净升起。Soul 自己就有现成入口
+// `-[SOPrivateChatViewController popupKeyBoard]`：反汇编确认其内部 = 把主窗口设为
+// key/visible + `[keyBoardViewVC becomeFirstResponder]`，直接复用它，不再自己猜输入框属性
+// （避免版本升级后属性名/层级变动失效）。
 // ⚠️ 只有 `popupKeyBoard` 这个**无参、无私有签名**的入口可靠；不要去 hook 它的内部
 //    `keyboardWillShow:/keyBoardViewVC` 之类（class-dump 常把标量参数写成 id ⇒ ARC retain 崩溃）。
 // ⚠️ TrollFools 注入 App，无开关、无条件生效。
@@ -1289,16 +1294,20 @@ static void (*orig_pcViewWillAppear)(id, SEL, BOOL);
 static void hook_pcViewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_pcViewWillAppear) orig_pcViewWillAppear(self, _cmd, animated);
     SSDisableHomeSwipe(self);
-    // 下一帧再弹：等视图彻底 stable，避免与 push 转场抢帧（wctweak 同结论：viewWillAppear
-    // 下一帧 = 必须秒弹；挪到 viewDidAppear 反而要等转场结束才升键盘）。
-    dispatch_async(dispatch_get_main_queue(), ^{
-        SSPrivateChatAutoKeyboard(self);
-    });
+    // 注意：自动弹键盘不在这里触发。viewWillAppear 时 push 转场未结束、聊天栏容器还没上屏，
+    // 此刻弹会先出「裸键盘」、聊天栏挂上窗口后再重渲染一次 ⇒ 双弹。改到 viewDidAppear 触发。
 }
+
 static void (*orig_pcViewDidAppear)(id, SEL, BOOL);
 static void hook_pcViewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_pcViewDidAppear) orig_pcViewDidAppear(self, _cmd, animated);
     SSDisableHomeSwipe(self);
+    // v1.31.1：等页面彻底上屏（viewDidAppear）再延一小段，确保聊天栏已布局完成后再弹，
+    // 单次干净、不再双弹。dispatch_after 而非 dispatch_async：给转场收尾 + 聊天栏布局留余量。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        SSPrivateChatAutoKeyboard(self);
+    });
 }
 
 // 双保险：把右滑进空间的动作直接吞掉（该方法只有那条手势块会调）。
@@ -1417,7 +1426,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          NO);   // 日志默认关（干净版）；排查时 cfg 写 log=1
 
-        SSLog(@"=== SoulSlim v1.31.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.31.1 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
