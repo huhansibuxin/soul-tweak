@@ -1,6 +1,6 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.31.2 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.31.3 (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
 //  ── v1.31.0：新增「私聊打开自动弹键盘」（TrollFools 注入 App，无条件生效，无开关）──
 //    【需求】仿 wctweak 的「进入聊天自动呼出键盘」，做成所有私聊（SOPrivateChatViewController）
@@ -8,11 +8,12 @@
 //    【实现】Soul 自己就有现成入口 `-[SOPrivateChatViewController popupKeyBoard]`：反汇编确认
 //      其内部 = 把主窗口设为 key/visible + `[keyBoardViewVC becomeFirstResponder]`。直接复用它，
 //      不自己猜输入框属性（避免版本升级后属性名/层级变动失效）。
-//      · 触发点（v1.31.2）：仿 wctweak —— `hook_pcViewWillAppear` 末尾 `dispatch_async` 下一帧
-//        调用，转场一开始就弹（最快）。v1.31.1 曾挪到 viewDidAppear+0.15s 修双弹，但老板实测
-//        太慢；wctweak 同为「viewWillAppear 下一帧」却单弹干净，是因为它弹起后会调微信自己的
-//        「进入输入态」把输入栏状态同步跑完。本版先照 wctweak 时机做快版；若 Soul 仍双弹
-//        （聊天栏滞后重渲染），下一步再补 Soul 的「进入输入态」等价调用（需逆向定位方法名）。
+//      · 触发点（v1.31.3）：以 v1.31.1（单弹干净）为基线做提速 —— 在 `hook_pcViewDidAppear`
+//        末尾 `dispatch_async` 下一帧触发。viewDidAppear 时 push 转场已结束、聊天栏
+//        （inputAccessoryView）已上屏，再延一个 runloop tick 即弹，单次干净、不双弹；
+//        相比 v1.31.1 的「viewDidAppear + 0.15s 固定延迟」，去掉了那 0.15s 多余等待，更快。
+//        （v1.31.2 试过「viewWillAppear 下一帧」仿 wctweak 抢转场帧，但 Soul 聊天栏滞后上屏
+//          被 iOS 重渲染 ⇒ 双弹，故回退到 viewDidAppear 时序。）
 //      · 幂等（已是首响应者则无副作用）；离场 / 未上屏 / 正在 dismiss 一律早退，绝不误弹。
 //      · 只 hook `popupKeyBoard` 这个**无参、无私有签名**的公开入口；不去碰它内部的
 //        `keyboardWillShow:` / `keyBoardViewVC` 之类（class-dump 常把标量参数写成 id ⇒ ARC retain 崩溃）。
@@ -1268,9 +1269,9 @@ static void SSDisableHomeSwipe(id vc) {
                  (long)n, NSStringFromClass([vc class]));
 }
 
-// ── 私聊打开自动弹键盘（v1.31.0 新增，v1.31.2 改回转场即弹）──
-// 仿 wctweak 的「进入聊天自动呼出键盘」：进私聊页 → viewWillAppear 下一帧就让输入框成为
-// 第一响应者，转场一开始键盘就升起（最快）。Soul 自己就有现成入口
+// ── 私聊打开自动弹键盘（v1.31.0 新增，v1.31.3 提速优化）──
+// 仿 wctweak 的「进入聊天自动呼出键盘」：进私聊页 → 等聊天栏（inputAccessoryView 容器）真正
+// 上屏后再让输入框成为第一响应者，键盘随聊天栏一起干净升起（单弹）。Soul 自己就有现成入口
 // `-[SOPrivateChatViewController popupKeyBoard]`：反汇编确认其内部 = 把主窗口设为
 // key/visible + `[keyBoardViewVC becomeFirstResponder]`，直接复用它，不再自己猜输入框属性
 // （避免版本升级后属性名/层级变动失效）。
@@ -1294,19 +1295,20 @@ static void (*orig_pcViewWillAppear)(id, SEL, BOOL);
 static void hook_pcViewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_pcViewWillAppear) orig_pcViewWillAppear(self, _cmd, animated);
     SSDisableHomeSwipe(self);
-    // v1.31.2：仿 wctweak —— 转场一开始就弹（最快）。viewWillAppear 下一帧 dispatch，
-    // 等视图进入窗口后再弹，避免与 push 转场抢第一帧。popupKeyBoard 本身幂等
-    // （已是首响应者则无副作用），离场/dismiss/未上屏会在 SSPrivateChatAutoKeyboard 内早退。
-    dispatch_async(dispatch_get_main_queue(), ^{
-        SSPrivateChatAutoKeyboard(self);
-    });
+    // 自动弹键盘不在 viewWillAppear 触发：此刻 push 转场未结束、聊天栏容器还没上屏，
+    // 弹了会被 iOS 重渲染 ⇒ 双弹（v1.31.2 实测）。改到 viewDidAppear 触发。
 }
 
 static void (*orig_pcViewDidAppear)(id, SEL, BOOL);
 static void hook_pcViewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_pcViewDidAppear) orig_pcViewDidAppear(self, _cmd, animated);
     SSDisableHomeSwipe(self);
-    // 自动弹键盘已在 viewWillAppear 下一帧触发（转场一开始就弹），这里不再触发，避免重复。
+    // v1.31.3：转场已结束、聊天栏已上屏，再延一个 runloop tick（dispatch_async 下一帧）
+    // 即弹。相比 v1.31.1 的「viewDidAppear + 0.15s 固定延迟」去掉了多余等待，更快；
+    // 又比 v1.31.2 的「viewWillAppear 下一帧」晚到转场收尾之后，确保单弹干净。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SSPrivateChatAutoKeyboard(self);
+    });
 }
 
 // 双保险：把右滑进空间的动作直接吞掉（该方法只有那条手势块会调）。
@@ -1425,7 +1427,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          NO);   // 日志默认关（干净版）；排查时 cfg 写 log=1
 
-        SSLog(@"=== SoulSlim v1.31.2 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.31.3 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
