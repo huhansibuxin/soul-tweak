@@ -1,6 +1,18 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.30.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.31.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.31.0：新增「私聊打开自动弹键盘」（TrollFools 注入 App，无条件生效，无开关）──
+//    【需求】仿 wctweak 的「进入聊天自动呼出键盘」，做成所有私聊（SOPrivateChatViewController）
+//      打开即自动弹出键盘。
+//    【实现】Soul 自己就有现成入口 `-[SOPrivateChatViewController popupKeyBoard]`：反汇编确认
+//      其内部 = 把主窗口设为 key/visible + `[keyBoardViewVC becomeFirstResponder]`。直接复用它，
+//      不自己猜输入框属性（避免版本升级后属性名/层级变动失效）。
+//      · 触发点：`hook_pcViewWillAppear` 末尾 `dispatch_async` 下一帧调用，避免与 push 转场抢帧；
+//        幂等（已是首响应者则无副作用）；离场 / 未上屏 / 正在 dismiss 一律早退，绝不误弹。
+//      · 只 hook `popupKeyBoard` 这个**无参、无私有签名**的公开入口；不去碰它内部的
+//        `keyboardWillShow:` / `keyBoardViewVC` 之类（class-dump 常把标量参数写成 id ⇒ ARC retain 崩溃）。
+//      · 排查时 `log=1` 看 `auto_keyboard:` 那条。
 //
 //  ── v1.30.0：修复「广场刷新后『自己』点不动」—— 底栏按钮判定与 subviews 顺序彻底解耦 ──
 //    【根因（v1.29 自己引入的回归）】v1.29 为让聊天文字不被浮层盖住，加了
@@ -1252,10 +1264,36 @@ static void SSDisableHomeSwipe(id vc) {
                  (long)n, NSStringFromClass([vc class]));
 }
 
+// ── 私聊打开自动弹键盘（v1.31.0）──
+// 仿 wctweak 的「进入聊天自动呼出键盘」：进私聊页 → 下一帧让输入框成为第一响应者，
+// 键盘随页面一起升起。Soul 自己就有现成入口 `-[SOPrivateChatViewController popupKeyBoard]`：
+// 反汇编确认其内部 = 把主窗口设为 key/visible + `[keyBoardViewVC becomeFirstResponder]`，
+// 直接复用它，不再自己猜输入框属性（避免版本升级后属性名/层级变动失效）。
+// ⚠️ 只有 `popupKeyBoard` 这个**无参、无私有签名**的入口可靠；不要去 hook 它的内部
+//    `keyboardWillShow:/keyBoardViewVC` 之类（class-dump 常把标量参数写成 id ⇒ ARC retain 崩溃）。
+// ⚠️ TrollFools 注入 App，无开关、无条件生效。
+static void SSPrivateChatAutoKeyboard(id self) {
+    if (!self || ![self respondsToSelector:NSSelectorFromString(@"popupKeyBoard")]) return;
+    UIViewController *vc = (UIViewController *)self;
+    if (!vc.isViewLoaded || vc.view.window == nil) return;
+    if (vc.isBeingDismissed || vc.isMovingFromParentViewController) return;
+    @try {
+        SEL sel = NSSelectorFromString(@"popupKeyBoard");
+        IMP imp = [self methodForSelector:sel];
+        if (imp) ((void (*)(id, SEL))imp)(self, sel);
+        SSLog(@"auto_keyboard: popupKeyBoard 已触发（幂等，已是首响应者则无副作用）");
+    } @catch (id e) {}
+}
+
 static void (*orig_pcViewWillAppear)(id, SEL, BOOL);
 static void hook_pcViewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_pcViewWillAppear) orig_pcViewWillAppear(self, _cmd, animated);
     SSDisableHomeSwipe(self);
+    // 下一帧再弹：等视图彻底 stable，避免与 push 转场抢帧（wctweak 同结论：viewWillAppear
+    // 下一帧 = 必须秒弹；挪到 viewDidAppear 反而要等转场结束才升键盘）。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SSPrivateChatAutoKeyboard(self);
+    });
 }
 static void (*orig_pcViewDidAppear)(id, SEL, BOOL);
 static void hook_pcViewDidAppear(id self, SEL _cmd, BOOL animated) {
@@ -1379,7 +1417,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          NO);   // 日志默认关（干净版）；排查时 cfg 写 log=1
 
-        SSLog(@"=== SoulSlim v1.30.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.31.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
