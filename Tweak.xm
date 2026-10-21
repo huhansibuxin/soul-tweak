@@ -1,8 +1,30 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.33.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.33.1 (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
-//  ── v1.33.0：移除「聊天列表点头像进私聊」+ 根治聊天输入栏上方快捷条残留 ──
+//  ── v1.33.1：快捷条 CPU 精确化 + 高度仍未塌陷的运行时报错 ──
+//    · v1.33.0 实测：左右滑动/点击已失效（alpha=0 + 禁交互生效），但**高度还在没归 0**。
+//      静态分析实锤（initWithFrame: 反汇编）：collectionView 是 `.edges.equalTo(容器)` 钉上去的，
+//      `setViewHeight:` 只往 ivar 存 float、不碰任何约束 ⇒ 容器自身没有高度约束，高度只能由
+//      **父容器**决定（height 约束 / top+bottom 定位 / stack view 皆有可能，不能猜）。
+//    · CPU 精确化（老板要求「不要递归、精确命中、省开销」）：
+//        ① 删掉 v1.33.0 的递归 SSCollapseTopFuncList —— 键盘路径 layoutSubviews 触发极频繁，
+//           而容器 alpha=0 已让整棵子树不可见、UI=NO 已让其不吃触摸，递归逐个子视图再设一遍
+//           完全是多余开销 ⇒ 改为容器 + collectionView（属性精确取）O(1) 命中；
+//        ② 高度约束解析一次后弱引用缓存（换容器实例自动失效重解析，绝不跨实例复用约束指针）；
+//        ③ 阶梯式塌陷：先找 height 约束；找不到就把 bottom 约束 constant 上移「当前高度」
+//           （等价高度 0，不动 top，聊天窗口随之顶上来）；
+//        ④ 新增**无条件落盘**的诊断 dump（不依赖 log=1）：换容器实例时把父链 3 层 + 涉及本
+//           容器的全部约束写进 soulslim.log —— 一次搞清高度到底谁在管，不再纸上谈兵。
+//    · 底栏热路径继续省：SSLabelViewOf / SSButtonLabelText 每轮 layout 都遍历按钮整棵子树 +
+//      每视图 performSelector 取值 ⇒ 改为按按钮实例缓存（关联对象随实例销毁自动失效，
+//      换新按钮自动重解析，superview 链校验防 Soul 换 label 实例后拿到 stale）；
+//      SSClassifyRoles 四角色全部已解析且存活时直接返回，跳过整轮子树遍历；
+//      bringSubviewToFront: 加「已在最前」守卫（会重排 subviews 数组、还可能触发 layout）。
+//    · SSNeutralizeDecorRecursive 保持递归不动：底栏树小（约 20-40 节点）、写入有守卫，
+//      且 v1.20 教训是「必须递归关深层装饰吃触摸」—— 为 <2% 的收益引入正确性风险不值。
+//
+//  ── v1.33.0：移除「聊天列表点头像进私聊」+ 根治聊天输入栏上方快捷条残留（视觉/交互侧）──
 //    · 移除 v1.32.x 的「点头像进私聊」功能：hook meetTap / tapHead 整段删除（函数 + 指针 +
 //      %ctor 注册 + 段落注释全部清掉）。老板实测不需要，已删干净。
 //    · 根治聊天输入栏上方「快捷功能条」(SAKeyboardTopFuncListView) 残留。之前只把 cell 淡出 +
@@ -74,8 +96,10 @@
 //        十几个子视图各分配一个字符串；**而且 hiding / relayout / neutralize 各扫一遍 subviews**，
 //        等于每轮扫 3 遍、分配几十个字符串。
 //      · `SSHardKillView` 每轮对同一批视图重复遍历整棵子树（明明早已杀过）。
-//      · 键盘快捷条 layoutSubviews（触发更频繁）原 `SSFadeTopFuncCells` 也每视图分配字符串；
-//        现 v1.33.0 改为 `SSCollapseTopFuncList` 递归只写 alpha/userInteractionEnabled（零字符串分配）。
+//      · 键盘快捷条 layoutSubviews（触发更频繁）v1.33.0 的 `SSCollapseTopFuncList` 递归遍历
+//        整棵子树；v1.33.1 进一步精确化：容器 alpha=0 已让整棵子树不可见、UI=NO 已让其不吃
+//        触摸，递归逐个子视图再设一遍纯属浪费 ⇒ 改为容器 + collectionView 属性精确命中（O(1)），
+//        高度约束解析一次后弱引用缓存（换容器实例自动失效重解析）。
 //    修法：
 //      · `SSIsTabBarButton` 改**缓存类 + isKindOfClass:** ⇒ 零字符串分配；
 //        类名判断统一改 `object_getClassName + strstr`（零分配）。
@@ -507,16 +531,35 @@ static void SSGuardKeepVisible(UIView *v) {
 }
 
 // 取按钮内承载文字的 label 视图（用于文字可见守护 + 置顶）。
+// ⚡ v1.33.1 CPU：底栏 layoutSubviews 是高频路径，原实现每轮都遍历按钮整棵子树、
+//   每个子视图走一次 performSelector 取值 —— label 实例在按钮生命周期内稳定，
+//   解析一次后按按钮实例缓存（关联对象随实例销毁自动失效，换新按钮自动重解析）。
+//   缓存命中只做一次指针比较；另加 superview 链校验防 Soul 换 label 实例后拿到 stale。
+static const void *kLabelViewCacheKey = &kLabelViewCacheKey;
+static const void *kLabelTextCacheKey = &kLabelTextCacheKey;
+
 static UIView *SSLabelViewOf(UIView *btn) {
+    if (!btn) return nil;
+    id cached = objc_getAssociatedObject(btn, kLabelViewCacheKey);
+    if (cached) {
+        if (cached == (id)[NSNull null]) return nil;
+        UIView *lv = (UIView *)cached;
+        if (lv.superview == btn || lv.superview.superview == btn) return lv;  // 仍在按钮内 ⇒ 缓存有效
+        objc_removeAssociatedObject(btn, kLabelViewCacheKey);                  // 被换掉了 ⇒ 重解析
+    }
+    UIView *found = nil;
     for (UIView *sv in btn.subviews) {
         id t = SSCall0(sv, @"text");
-        if ([t isKindOfClass:[NSString class]] && [(NSString *)t length] > 0) return sv;
+        if ([t isKindOfClass:[NSString class]] && [(NSString *)t length] > 0) { found = sv; break; }
         for (UIView *sv2 in sv.subviews) {
             id t2 = SSCall0(sv2, @"text");
-            if ([t2 isKindOfClass:[NSString class]] && [(NSString *)t2 length] > 0) return sv2;
+            if ([t2 isKindOfClass:[NSString class]] && [(NSString *)t2 length] > 0) { found = sv2; break; }
         }
+        if (found) break;
     }
-    return nil;
+    objc_setAssociatedObject(btn, kLabelViewCacheKey,
+                             found ?: (id)[NSNull null], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return found;
 }
 
 // ---- 位置守护已删除（v1.27.0）----
@@ -526,15 +569,23 @@ static UIView *SSLabelViewOf(UIView *btn) {
 // （每次 center 变化都回调）⇒ 全部删除，减少主线程无谓开销。
 
 static NSString *SSButtonLabelText(UIView *btn) {
+    // ⚡ v1.33.1 CPU：同 SSLabelViewOf —— tab 按钮文字静态，解析一次按实例缓存。
+    if (!btn) return nil;
+    id cached = objc_getAssociatedObject(btn, kLabelTextCacheKey);
+    if (cached) return (cached == (id)[NSNull null]) ? nil : (NSString *)cached;
+    NSString *found = nil;
     for (UIView *sv in btn.subviews) {
         id t = SSCall0(sv, @"text");
-        if ([t isKindOfClass:[NSString class]] && [(NSString *)t length] > 0) return t;
+        if ([t isKindOfClass:[NSString class]] && [(NSString *)t length] > 0) { found = t; break; }
         for (UIView *sv2 in sv.subviews) {
             id t2 = SSCall0(sv2, @"text");
-            if ([t2 isKindOfClass:[NSString class]] && [(NSString *)t2 length] > 0) return t2;
+            if ([t2 isKindOfClass:[NSString class]] && [(NSString *)t2 length] > 0) { found = t2; break; }
         }
+        if (found) break;
     }
-    return nil;
+    objc_setAssociatedObject(btn, kLabelTextCacheKey,
+                             found ?: (id)[NSNull null], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return found;
 }
 
 // ⚡ 性能：缓存类对象，用 isKindOfClass:（零字符串分配）替代 NSStringFromClass+containsString。
@@ -608,6 +659,12 @@ static void SSClassifyRoles(UIView *bar, NSArray<UIView *> *btns) {
         for (int i = 0; i < SSBtnRoleCount; i++) gRoleBtn[i] = nil;
     }
     for (int i = 0; i < SSBtnRoleCount; i++) if (!SSRoleAlive((SSBtnRole)i, bar)) gRoleBtn[i] = nil;
+
+    // ⚡ v1.33.1 CPU：四个角色全部已解析且存活 ⇒ 直接返回，跳过整轮「每按钮两深层子树
+    //   遍历 + performSelector 取值」。角色失效（重建/被移出）时上一行已清表，自然重解析。
+    BOOL allResolved = YES;
+    for (int i = 0; i < SSBtnRoleCount; i++) if (!gRoleBtn[i]) { allResolved = NO; break; }
+    if (allResolved) return;
 
     for (UIView *b in btns) {
         NSString *lab = SSButtonLabelText(b);
@@ -980,7 +1037,10 @@ static void SSEnsureChatLabelVisible(UIView *barV) {
             SSLog(@"chat label: 字色不可见 %@ -> 修正为 %@", cur, ref);
         }
     }
-    [chatBtn bringSubviewToFront:lv];            // 只在按钮内部置顶，不动底栏按钮顺序
+    // ⚡ v1.33.1 CPU：bringSubviewToFront: 会重排按钮的 subviews 数组、还可能触发 layout，
+    //    而底栏 layoutSubviews 是高频路径。原实现每轮无条件调用 —— 加「已在最前」守卫，
+    //    绝大多数轮次直接跳过，一次数组操作都不做。
+    if (chatBtn.subviews.lastObject != lv) [chatBtn bringSubviewToFront:lv];  // 只在按钮内部置顶，不动底栏按钮顺序
 }
 
 static void SSRelayoutTabBarWithButtons(id bar, NSArray<UIView *> *btns) {
@@ -1373,18 +1433,53 @@ static void hook_gcKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc)
 static void (*orig_vrKb_request)(id, SEL, id);
 static void hook_vrKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc) return; orig_vrKb_request(self, _cmd, text); }
 
-#pragma mark - 快捷功能条（整条隐藏：容器 alpha=0 + 禁横向滚动 + 高度塌 0）
+#pragma mark - 快捷功能条（整条隐藏：精确命中零递归 + 高度阶梯式塌陷）
 
-// 递归把整条快捷栏（SAKeyboardTopFuncListView 容器 + 内部 collectionView + 所有 cell + guideView）
-// 全部隐身、禁交互。alpha=0 时 UIView 自动移出命中测试与渲染 —— 既能灭掉容器本身可能残留的
-// 背景/边框空白条，又能防止「只归零高度、子视图溢出到下方聊天输入区截走触摸」的回归（聊天窗点不动）。
-static void SSCollapseTopFuncList(UIView *v) {
-    for (UIView *sv in v.subviews) {
-        SSCollapseTopFuncList(sv);
-    }
-    if (v.alpha != 0.0f) v.alpha = 0.0f;                       // 幂等：已是 0 就不再写
-    if (v.userInteractionEnabled) v.userInteractionEnabled = NO;
+// 诊断专用：**无条件落盘**（不依赖 log=1），用于把「高度到底由谁决定」的运行时实锤抓回来。
+// 静态分析已确认：SAKeyboardTopFuncListView 自身没有高度约束（collectionView 是
+// `.edges.equalTo(容器)` 钉上去的，setViewHeight: 只往 ivar 存了个 float，不碰任何约束），
+// 所以容器高度只能由**父容器**决定 —— 到底是 height 约束、top/bottom 定位、还是 stack view，
+// 必须运行时看，不能猜。
+static void SSDiag(NSString *s) {
+    NSString *line = [NSString stringWithFormat:@"[SoulSlim][diag] %@\n", s];
+    FILE *f = fopen(SSLogPath().UTF8String, "a");
+    if (f) { fputs(line.UTF8String, f); fclose(f); }
 }
+
+static void SSDiagTopFunc(UIView *tv) {
+    SSDiag([NSString stringWithFormat:@"self %@ f=%@ a=%.2f ui=%d",
+            NSStringFromClass([tv class]), NSStringFromCGRect(tv.frame), tv.alpha,
+            (int)tv.userInteractionEnabled]);
+    UIView *p = tv;
+    for (int i = 1; i <= 3; i++) {
+        p = p.superview;
+        if (!p) break;
+        SSDiag([NSString stringWithFormat:@"parent+%d %@ f=%@", i,
+                NSStringFromClass([p class]), NSStringFromCGRect(p.frame)]);
+    }
+    // 把 self / superview 里「涉及本容器」的约束全打出来（一眼看出高度谁在管）
+    for (int i = 0; i <= 1; i++) {
+        UIView *pool = (i == 0) ? tv : tv.superview;
+        if (!pool) continue;
+        for (NSLayoutConstraint *c in pool.constraints) {
+            if (c.firstItem == tv || c.secondItem == tv)
+                SSDiag([NSString stringWithFormat:@"con[%s] %@", i ? "super" : "self", c.description]);
+        }
+    }
+}
+
+// v1.33.1 精确化（CPU）：
+//   · **删掉 v1.33.0 的递归 SSCollapseTopFuncList** —— 它每轮 layout 都遍历整棵子树，
+//     collectionView 下几十个 cell 各带子视图，而键盘路径 layoutSubviews 触发极频繁，
+//     这是纯浪费：容器 alpha=0 已让整棵子树不可见，userInteractionEnabled=NO 已让整棵子树
+//     不吃触摸，递归逐个子视图再设一遍完全是多余的。
+//   · collectionView 用**属性精确取到**后禁滚动，不再靠递归找 cell。
+//   · 高度约束**只解析一次并缓存**（弱引用按实例失效），之后每轮只读一次 constant；
+//     整个 hook 无任何字符串分配、无子树遍历。
+static __weak UIView             *sTopFuncOwner    = nil;  // 上次处理的容器实例（换实例自动重解析）
+static __weak NSLayoutConstraint *sTopFuncHC       = nil;  // 容器高度约束（缓存）
+static BOOL                       sTopFuncResolved = NO;   // 高度约束已解析过
+static BOOL                       sTopFuncBotShift = NO;   // 已用 bottom 约束塌过（防重复累减）
 
 static void (*orig_topFuncList_layoutSubviews)(id, SEL);
 static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
@@ -1392,43 +1487,69 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
     if (!kHideTopFunc) return;
     UIView *tv = (UIView *)self;
 
-    // 1) 整条隐身 + 禁交互（alpha=0 移出命中测试，绝不截走下方聊天窗触摸）
-    SSCollapseTopFuncList(tv);
-
-    // 2) 禁掉内部 collectionView 的横向滚动/翻页（防右滑露出第二页 掷骰子/AI礼物/猜拳）
-    //    SAKeyboardTopFuncListView 持有 collectionView 属性（UICollectionView）；它重写了
-    //    setHidden:，所以容器本身用 alpha=0 而非 setHidden:，collectionView 不受影响照常 hidden。
-    id cv = nil;
-    SEL cvSel = NSSelectorFromString(@"collectionView");
-    if ([tv respondsToSelector:cvSel]) cv = [tv performSelector:cvSel];
-    if (!cv && [tv respondsToSelector:@selector(valueForKey:)]) {
-        @try { cv = [tv valueForKey:@"collectionView"]; } @catch (id e) { cv = nil; }
+    // ── 换了一个容器实例（每开一次私聊都会重建）⇒ 清缓存重新解析，绝不跨实例复用约束指针 ──
+    if (tv != sTopFuncOwner) {
+        sTopFuncOwner    = tv;
+        sTopFuncHC       = nil;
+        sTopFuncResolved = NO;
+        sTopFuncBotShift = NO;
+        SSDiagTopFunc(tv);                 // 一次性诊断：父链 + 涉及本容器的全部约束
     }
-    if (cv) {
+
+    // ── 高度塌陷（阶梯式，解析一次）──────────────────────────────────────────
+    if (!sTopFuncResolved) {
+        sTopFuncResolved = YES;
+        // ① 优先找 height 约束（self 上，或 superview 上引用 self 的）
+        for (int i = 0; i <= 1 && !sTopFuncHC; i++) {
+            UIView *pool = (i == 0) ? tv : tv.superview;
+            if (!pool) continue;
+            for (NSLayoutConstraint *c in pool.constraints) {
+                if (c.firstItem != tv && c.secondItem != tv) continue;
+                if (c.firstAttribute == NSLayoutAttributeHeight ||
+                    c.secondAttribute == NSLayoutAttributeHeight) {
+                    sTopFuncHC = c;
+                    SSLog(@"topFunc: found height con: %@", c.description);
+                    break;
+                }
+            }
+        }
+        if (sTopFuncHC) {
+            if (fabs(sTopFuncHC.constant) > 0.5) {
+                SSLog(@"topFunc: collapse height %.1f -> 0", sTopFuncHC.constant);
+                sTopFuncHC.constant = 0.0;
+            }
+        } else if (!sTopFuncBotShift && tv.superview && tv.frame.size.height > 0.5) {
+            // ② 没有 height 约束 ⇒ 容器是被 top/bottom 定位的。把 bottom 约束的 constant
+            //    上移「当前高度」，等价于把高度变成 0（不动 top，聊天窗口随之顶上来）。
+            //    注意方向：firstItem==tv 时 constant 要减；secondItem==tv 时要加。
+            CGFloat h = tv.frame.size.height;
+            for (NSLayoutConstraint *c in tv.superview.constraints) {
+                BOOL isBot = (c.firstItem == tv   && c.firstAttribute  == NSLayoutAttributeBottom) ||
+                             (c.secondItem == tv  && c.secondAttribute == NSLayoutAttributeBottom);
+                if (!isBot) continue;
+                BOOL forward = (c.firstItem == tv);
+                SSLog(@"topFunc: collapse via bottom con %.1f -> %.1f (h=%.1f)",
+                      c.constant, c.constant + (forward ? -h : h), h);
+                c.constant += (forward ? -h : h);
+                sTopFuncBotShift = YES;
+                break;
+            }
+        }
+        if (!sTopFuncHC && !sTopFuncBotShift)
+            SSLog(@"topFunc: NO height/bottom con found — 高度可能由 stack view 或 frame 布局决定（看 diag）");
+    }
+
+    // ── 精确隐身 + 禁交互（O(1)，整棵子树一并失效，无需递归）─────────────────
+    if (tv.alpha != 0.0f) tv.alpha = 0.0f;
+    if (tv.userInteractionEnabled) tv.userInteractionEnabled = NO;
+
+    // ── 精确禁掉内部 collectionView 的横向滚动/翻页（防右滑露出第二页）────────
+    SEL cvSel = NSSelectorFromString(@"collectionView");
+    if ([tv respondsToSelector:cvSel]) {
+        id cv = [tv performSelector:cvSel];
         if ([cv respondsToSelector:@selector(setScrollEnabled:)])          [cv setScrollEnabled:NO];
         if ([cv respondsToSelector:@selector(setBounces:)])                [cv setBounces:NO];
         if ([cv respondsToSelector:@selector(setUserInteractionEnabled:)]) [cv setUserInteractionEnabled:NO];
-        if ([cv respondsToSelector:@selector(setHidden:)])                 [cv setHidden:YES];
-    }
-
-    // 3) 塌掉「真正」的高度约束：self 上的 + superview 上引用 self 的，都置 0（清空白占位）。
-    //    之前只在 self.constraints 里找，若约束装在 superview 上（或 secondItem==self）就漏了，
-    //    导致高度塌不掉、留一条空白。这里两处都查，且每次 layout 重应用（防 Soul 重置）。
-    for (NSLayoutConstraint *c in tv.constraints) {
-        if (c.firstAttribute == NSLayoutAttributeHeight && fabs(c.constant) > 0.5) {
-            c.constant = 0.0;
-            SSLog(@"topFunc: collapse self height -> 0");
-        }
-    }
-    if (tv.superview) {
-        for (NSLayoutConstraint *c in tv.superview.constraints) {
-            if (((c.firstItem == tv && c.firstAttribute == NSLayoutAttributeHeight) ||
-                 (c.secondItem == tv && c.secondAttribute == NSLayoutAttributeHeight)) &&
-                fabs(c.constant) > 0.5) {
-                c.constant = 0.0;
-                SSLog(@"topFunc: collapse superview height ref -> 0");
-            }
-        }
     }
 }
 
@@ -1466,7 +1587,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          NO);   // 日志默认关（干净版）；排查时 cfg 写 log=1
 
-        SSLog(@"=== SoulSlim v1.33.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.33.1 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
