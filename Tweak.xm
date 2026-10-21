@@ -1,6 +1,15 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.31.3 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.32.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.32.0：聊天列表「点头像」改为进私聊 ──
+//    【需求】聊天列表 cell 点名字/聊天内容进私聊，但点头像会进对方空间；老板要求点头像也进私聊。
+//    【实现】hook SOChatListTableViewCell 的 `tapHead`（原内部调 headBlock → 对方空间），
+//      改为找到所属 UITableView → 取 cell 的 indexPath → 直接调 delegate 的
+//      didSelectRowAtIndexPath:，完整复用「点行进私聊」的同一条通道（编辑态/置顶等分支
+//      它内部自己处理）。找不到 tableView 时回退原逻辑，不误伤其它场景。
+//    【说明】AI 小助手提示条（「小助手将提供实时聊天建议」）老板已在 App 内找到开关手动关闭，
+//      本插件不再处理。
 //
 //  ── v1.31.0：新增「私聊打开自动弹键盘」（TrollFools 注入 App，无条件生效，无开关）──
 //    【需求】仿 wctweak 的「进入聊天自动呼出键盘」，做成所有私聊（SOPrivateChatViewController）
@@ -1249,6 +1258,31 @@ static void hook_chatList_viewDidAppear_thenReload(id self, SEL _cmd, BOOL anima
     }
 }
 
+#pragma mark - 聊天列表点头像 → 进私聊（v1.32.0）
+
+// 默认：点名字/聊天内容走 VC 的 didSelectRowAtIndexPath: 进私聊；点头像走 cell 自己的
+// tapHead → headBlock → 进对方空间。老板要求「点头像也进私聊」，最简单做法：
+// hook tapHead，找到所属 UITableView → 取该 cell 的 indexPath → 直接调
+// didSelectRowAtIndexPath: 复用点行的同一条通道（编辑态/置顶等分支它内部自己处理）。
+// 找不到 tableView 时回退原逻辑，绝不误伤其它场景。
+static void (*orig_tapHead)(id, SEL);
+static void hook_tapHead(id self, SEL _cmd) {
+    UITableViewCell *cell = (UITableViewCell *)self;
+    UIView *v = cell;
+    while (v && ![v isKindOfClass:[UITableView class]]) v = v.superview;
+    UITableView *tv = (UITableView *)v;
+    if (tv) {
+        NSIndexPath *ip = [tv indexPathForCell:cell];
+        if (ip && tv.delegate &&
+            [tv.delegate respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) {
+            [tv.delegate tableView:tv didSelectRowAtIndexPath:ip];
+            SSLog(@"avatar_tap: redirected to didSelectRow (enter private chat)");
+            return;
+        }
+    }
+    if (orig_tapHead) orig_tapHead(self, _cmd);
+}
+
 #pragma mark - 禁用「单聊页右滑进入对方空间」
 
 // 该手势在 -[SOPrivateChatViewController createUI] 里 initWithActionBlock: 创建、
@@ -1427,7 +1461,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          NO);   // 日志默认关（干净版）；排查时 cfg 写 log=1
 
-        SSLog(@"=== SoulSlim v1.31.3 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.32.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
@@ -1456,6 +1490,10 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         // 聊天列表补救重载
         SSHook(SSClass(@"SOChatListViewController"), @"viewDidAppear:",
                (IMP)&hook_chatList_viewDidAppear_thenReload, (IMP *)&gOrigChatListViewDidAppear);
+
+        // 聊天列表点头像 → 进私聊（v1.32.0）：重定向 tapHead 复用 didSelectRow 通道
+        SSHook(SSClass(@"SOChatListTableViewCell"), @"tapHead",
+               (IMP)&hook_tapHead, (IMP *)&orig_tapHead);
 
         // 禁用单聊页「右滑进入对方空间」
         Class pcvc = SSClass(@"SOPrivateChatViewController");
