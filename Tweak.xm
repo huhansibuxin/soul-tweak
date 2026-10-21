@@ -1,6 +1,22 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.33.1 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.33.2 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.33.2：高度归零实证修复（设备 diag 实锤，v1.33.1 为什么没归零）──
+//    v1.33.1 诊断 dump（无条件落盘）抓到铁证：容器约束其实是
+//      · `self` 上：`SAKeyboardTopFuncListView.height == 44`（Masonry 约束）；
+//      · `superview` 上：`container.left == parent.left` + `container.bottom == 输入框.top + 1`
+//        ⇒ 容器 = left+bottom 定位 + height==44。
+//    所以 v1.33.1「找不到 height 约束」的判断是错的（约束就在 self.constraints 里，
+//    也找到了、也置 0 了）——真正没归零的原因：**改 constraint.constant 不会自动重排**，
+//    Auto Layout 只在下一轮布局时才读 constant；改完不 setNeedsLayout、Soul 也不再触发
+//    布局 ⇒ frame 永远停在 44。
+//    v1.33.2 修法（三管齐下 + 一道保险）：
+//      ① 每轮 layout 都把 height 约束 constant 压回 0（Soul 重置就再压，幂等零开销）；
+//      ② 每轮直接改 frame.height=0 —— 视觉立即生效，不等布局周期；
+//      ③ setNeedsLayout，让下一轮布局按 constant=0 重算，与 frame 一致（不闪）；
+//      ④ 保险：每轮 containsObject 校验缓存的约束还在不在 tv.constraints 里 ——
+//         防 Soul 用 Masonry remakeConstraints 换掉约束对象（改旧对象没用）。
 //
 //  ── v1.33.1：快捷条 CPU 精确化 + 高度仍未塌陷的运行时报错 ──
 //    · v1.33.0 实测：左右滑动/点击已失效（alpha=0 + 禁交互生效），但**高度还在没归 0**。
@@ -1496,7 +1512,15 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
         SSDiagTopFunc(tv);                 // 一次性诊断：父链 + 涉及本容器的全部约束
     }
 
-    // ── 高度塌陷（阶梯式，解析一次）──────────────────────────────────────────
+    // ── 高度塌陷（解析一次 + **每轮重应用**，v1.33.2 实证修复）──────────────
+    //     v1.33.1 的 bug（设备 diag 实锤）：height==44 约束明明就在 self.constraints 里、
+    //     也找到了并置 0，但高度就是不变。根因：**改 constraint.constant 不会自动重排** ——
+    //     Auto Layout 只在下一轮布局时才读 constant，改完不 setNeedsLayout、Soul 也不再
+    //     触发布局 ⇒ frame 永远停在 44。
+    //     v1.33.2 修法（三管齐下）：
+    //       ① 每轮都把 constant 压回 0（Soul 若重置就再压，幂等写入零开销）；
+    //       ② 每轮直接改 frame.height=0 —— 视觉立即生效，不等布局周期；
+    //       ③ setNeedsLayout 让下一轮布局按 constant=0 重算，与 frame 一致（防闪）。
     if (!sTopFuncResolved) {
         sTopFuncResolved = YES;
         // ① 优先找 height 约束（self 上，或 superview 上引用 self 的）
@@ -1513,12 +1537,7 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
                 }
             }
         }
-        if (sTopFuncHC) {
-            if (fabs(sTopFuncHC.constant) > 0.5) {
-                SSLog(@"topFunc: collapse height %.1f -> 0", sTopFuncHC.constant);
-                sTopFuncHC.constant = 0.0;
-            }
-        } else if (!sTopFuncBotShift && tv.superview && tv.frame.size.height > 0.5) {
+        if (!sTopFuncHC && !sTopFuncBotShift && tv.superview && tv.frame.size.height > 0.5) {
             // ② 没有 height 约束 ⇒ 容器是被 top/bottom 定位的。把 bottom 约束的 constant
             //    上移「当前高度」，等价于把高度变成 0（不动 top，聊天窗口随之顶上来）。
             //    注意方向：firstItem==tv 时 constant 要减；secondItem==tv 时要加。
@@ -1538,6 +1557,34 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
         if (!sTopFuncHC && !sTopFuncBotShift)
             SSLog(@"topFunc: NO height/bottom con found — 高度可能由 stack view 或 frame 布局决定（看 diag）");
     }
+    // 每轮重应用：height 约束压 0（Soul 重置就再压）
+    // 防 Soul 用 Masonry remakeConstraints 换掉约束对象：缓存的旧对象一旦不在
+    // tv.constraints 里就失效了（改它没用）⇒ 每轮 containsObject 校验一次，不在就重新找。
+    if (sTopFuncHC && ![tv.constraints containsObject:sTopFuncHC]) {
+        sTopFuncHC = nil;
+        for (NSLayoutConstraint *c in tv.constraints) {
+            if (c.firstItem != tv && c.secondItem != tv) continue;
+            if (c.firstAttribute == NSLayoutAttributeHeight ||
+                c.secondAttribute == NSLayoutAttributeHeight) {
+                sTopFuncHC = c;
+                SSLog(@"topFunc: height con 被换过，重新解析: %@", c.description);
+                break;
+            }
+        }
+    }
+    if (sTopFuncHC && fabs(sTopFuncHC.constant) > 0.5) {
+        sTopFuncHC.constant = 0.0;
+        SSLog(@"topFunc: re-collapse height -> 0 (每轮重应用)");
+    }
+    // 直接改 frame：不等布局周期，视觉立即归零（幂等：已是 0 就不写）
+    if (tv.frame.size.height > 0.5) {
+        CGRect f = tv.frame;
+        f.size.height = 0.0;
+        tv.frame = f;
+        SSLog(@"topFunc: frame height -> 0 (直接改，不等布局)");
+    }
+    // 通知布局系统按新 constant 重算（下一轮与 frame 一致，不会闪）
+    if (sTopFuncHC) [tv setNeedsLayout];
 
     // ── 精确隐身 + 禁交互（O(1)，整棵子树一并失效，无需递归）─────────────────
     if (tv.alpha != 0.0f) tv.alpha = 0.0f;
@@ -1587,7 +1634,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          NO);   // 日志默认关（干净版）；排查时 cfg 写 log=1
 
-        SSLog(@"=== SoulSlim v1.33.1 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.33.2 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
