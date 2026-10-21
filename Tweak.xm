@@ -545,7 +545,7 @@ static UIView *SSLabelViewOf(UIView *btn) {
         if (cached == (id)[NSNull null]) return nil;
         UIView *lv = (UIView *)cached;
         if (lv.superview == btn || lv.superview.superview == btn) return lv;  // 仍在按钮内 ⇒ 缓存有效
-        objc_removeAssociatedObject(btn, kLabelViewCacheKey);                  // 被换掉了 ⇒ 重解析
+        objc_setAssociatedObject(btn, kLabelViewCacheKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);  // 被换掉了 ⇒ 重解析
     }
     UIView *found = nil;
     for (UIView *sv in btn.subviews) {
