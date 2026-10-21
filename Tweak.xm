@@ -1,19 +1,22 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.32.2 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.33.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
-//  ── v1.32.0 / v1.32.1 / v1.32.2：聊天列表「点头像」改为进私聊 ──
-//    【需求】聊天列表 cell 点名字/聊天内容进私聊，但点头像会进对方空间；老板要求点头像也进私聊。
-//    【v1.32.0 初版（失败）】hook tapHead 重定向去调 didSelectRowAtIndexPath:，但该路对部分
-//      会话类型仍按类型分支、未稳定进私聊，实测头像仍进空间。
-//    【v1.32.1（失败）】以为 tapHead 是头像入口，直接调 chatBlock。实测老板装上仍进空间
-//      —— 拉回设备 dylib 用 Python 校验确认装的确实是 v1.32.1（没装错版本），问题在 hook 错了方法。
-//    【v1.32.2 真因定位+修复】自写脚本遍历 createUI 的所有 initWithTarget:action:，定位头像
-//      手势的真实 action 是 `meetTap`（UITapGestureRecognizer 绑在 headPortraitView），**不是
-//      tapHead**。tapHead 是没人调用的死入口（头像根本不走它），所以前两版都无效。meetTap 内部
-//      按会话类型分支（普通→chatBlock 进私聊 / meet→headBlock 进空间 / 群→chatRoomBlock）。
-//      故 v1.32.2 直接 hook meetTap，调 chatBlock（与内容/行点击进私聊同源），所有分支一律进私聊；
-//      chatBlock 为 nil 才回退原逻辑。保留 hook_tapHead 作双保险（理论上不可达）。
+//  ── v1.33.0：移除「聊天列表点头像进私聊」+ 根治聊天输入栏上方快捷条残留 ──
+//    · 移除 v1.32.x 的「点头像进私聊」功能：hook meetTap / tapHead 整段删除（函数 + 指针 +
+//      %ctor 注册 + 段落注释全部清掉）。老板实测不需要，已删干净。
+//    · 根治聊天输入栏上方「快捷功能条」(SAKeyboardTopFuncListView) 残留。之前只把 cell 淡出 +
+//      把自己高度约束置 0，有两问题：
+//        (a) 容器自身可能残留背景/边框，且高度约束若装在 superview 上（或 secondItem==self）
+//            就漏找、塌不掉 ⇒ 留一条空白横条；
+//        (b) 内部 collectionView 横向滚动/翻页未禁，右滑仍能露出第二页（掷骰子/AI礼物/猜拳等）。
+//      本版做法（见 hook_topFuncList_layoutSubviews）：
+//        ① 整条容器 alpha=0 —— UIView 的 alpha<0.01 自动移出命中测试+渲染，顺手灭掉空白条，
+//           并防止「只归零高度、子视图溢出到下方聊天输入区截走触摸」的回归（聊天窗点不动）；
+//        ② 递归把所有子视图（collectionView / cell / guideView）alpha=0 且禁交互；
+//        ③ 禁掉 collectionView 的 scrollEnabled/bounces/交互/hidden，防右滑翻页露项；
+//        ④ 把 self 上、以及 superview 上「引用 self」的高度约束都塌 0（清空白占位），
+//           且每次 layout 重应用（防 Soul 重置）。全程不碰下方聊天输入/键盘区域。
 //    【说明】AI 小助手提示条（「小助手将提供实时聊天建议」）老板已在 App 内找到开关手动关闭，
 //      本插件不再处理。
 //
@@ -71,7 +74,8 @@
 //        十几个子视图各分配一个字符串；**而且 hiding / relayout / neutralize 各扫一遍 subviews**，
 //        等于每轮扫 3 遍、分配几十个字符串。
 //      · `SSHardKillView` 每轮对同一批视图重复遍历整棵子树（明明早已杀过）。
-//      · `SSFadeTopFuncCells`（键盘快捷条 layoutSubviews，触发更频繁）同样每视图分配字符串。
+//      · 键盘快捷条 layoutSubviews（触发更频繁）原 `SSFadeTopFuncCells` 也每视图分配字符串；
+//        现 v1.33.0 改为 `SSCollapseTopFuncList` 递归只写 alpha/userInteractionEnabled（零字符串分配）。
 //    修法：
 //      · `SSIsTabBarButton` 改**缓存类 + isKindOfClass:** ⇒ 零字符串分配；
 //        类名判断统一改 `object_getClassName + strstr`（零分配）。
@@ -1264,39 +1268,6 @@ static void hook_chatList_viewDidAppear_thenReload(id self, SEL _cmd, BOOL anima
     }
 }
 
-#pragma mark - 聊天列表点头像 → 进私聊（v1.32.0 / 真因定位+修复于 v1.32.2）
-
-// ⚠️ 真因（v1.32.2）：头像点击的真实入口是 `meetTap`（UITapGestureRecognizer 的 action，
-//   在 createUI 里绑定到头像 headPortraitView），**不是** `tapHead`。v1.32.0/1.32.1 hook 的
-//   tapHead 是个没人调用的死入口（实测头像根本不走它），所以两版都不生效。
-//   `meetTap` 内部按会话类型分支：普通聊天调 chatBlock（进私聊）、meet/匹配调 headBlock
-//   （进对方空间）、群聊调 chatRoomBlock。老板要求「点头像一律进私聊」——
-//   最简单且最稳：hook meetTap，直接调 chatBlock（与内容/行点击进私聊同源），覆盖所有分支。
-//   chatBlock 为 nil（理论上不会发生）才回退原逻辑。保留 hook_tapHead 作双保险。
-static void (*orig_tapHead)(id, SEL);
-static void hook_tapHead(id self, SEL _cmd) {
-    SEL chatSel = NSSelectorFromString(@"chatBlock");
-    if ([self respondsToSelector:chatSel]) {
-        id chatBlock = ((id (*)(id, SEL))objc_msgSend)(self, chatSel);
-        if (chatBlock) { ((void (^)(void))chatBlock)(); SSLog(@"avatar_tap: tapHead -> chatBlock"); return; }
-    }
-    if (orig_tapHead) orig_tapHead(self, _cmd);
-}
-
-static void (*orig_meetTap)(id, SEL);
-static void hook_meetTap(id self, SEL _cmd) {
-    SEL chatSel = NSSelectorFromString(@"chatBlock");
-    if ([self respondsToSelector:chatSel]) {
-        id chatBlock = ((id (*)(id, SEL))objc_msgSend)(self, chatSel);
-        if (chatBlock) {
-            ((void (^)(void))chatBlock)();
-            SSLog(@"avatar_tap: meetTap -> invoked chatBlock (enter private chat)");
-            return;
-        }
-    }
-    if (orig_meetTap) orig_meetTap(self, _cmd);
-}
-
 #pragma mark - 禁用「单聊页右滑进入对方空间」
 
 // 该手势在 -[SOPrivateChatViewController createUI] 里 initWithActionBlock: 创建、
@@ -1402,42 +1373,61 @@ static void hook_gcKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc)
 static void (*orig_vrKb_request)(id, SEL, id);
 static void hook_vrKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc) return; orig_vrKb_request(self, _cmd, text); }
 
-#pragma mark - 快捷功能条（只视觉淡出）
+#pragma mark - 快捷功能条（整条隐藏：容器 alpha=0 + 禁横向滚动 + 高度塌 0）
 
-static void SSFadeTopFuncCells(UIView *v) {
+// 递归把整条快捷栏（SAKeyboardTopFuncListView 容器 + 内部 collectionView + 所有 cell + guideView）
+// 全部隐身、禁交互。alpha=0 时 UIView 自动移出命中测试与渲染 —— 既能灭掉容器本身可能残留的
+// 背景/边框空白条，又能防止「只归零高度、子视图溢出到下方聊天输入区截走触摸」的回归（聊天窗点不动）。
+static void SSCollapseTopFuncList(UIView *v) {
     for (UIView *sv in v.subviews) {
-        // ⚡ 零分配：object_getClassName + strstr（原来每次 NSStringFromClass + containsString）。
-        const char *cn = object_getClassName(sv);
-        if (strstr(cn, "TopFuncListCell") || strstr(cn, "TopFuncItem")) {
-            if (sv.alpha != 0.0) sv.alpha = 0.0;                       // 幂等：已是 0 就不再写
-            if (sv.userInteractionEnabled) sv.userInteractionEnabled = NO;
-        }
-        SSFadeTopFuncCells(sv);
+        SSCollapseTopFuncList(sv);
     }
+    if (v.alpha != 0.0f) v.alpha = 0.0f;                       // 幂等：已是 0 就不再写
+    if (v.userInteractionEnabled) v.userInteractionEnabled = NO;
 }
 
 static void (*orig_topFuncList_layoutSubviews)(id, SEL);
 static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
     orig_topFuncList_layoutSubviews(self, _cmd);
     if (!kHideTopFunc) return;
-    SSFadeTopFuncCells((UIView *)self);
+    UIView *tv = (UIView *)self;
 
-    // 真正把这条横条收掉：它自身有一个 height==44 的 MASLayoutConstraint（实测），
-    // 之前只淡出 cell、约束还在 ⇒ 留一条空白横条。这里把高度约束 constant 置 0，
-    // 并关掉自身触摸（避免它虽高度 0 仍吃掉下面聊天输入框的触摸）。
-    // 只改约束 constant，不碰 frame；改完触发一次 layout 后 gTopFuncCollapsed 为真即不再动。
-    static BOOL gTopFuncCollapsed = NO;
-    if (!gTopFuncCollapsed) {
-        UIView *tv = (UIView *)self;
-        for (NSLayoutConstraint *c in tv.constraints) {
-            if (c.firstAttribute == NSLayoutAttributeHeight && fabs(c.constant) > 0.5) {
-                gTopFuncCollapsed = YES;
-                SSLog(@"topFunc: collapse height %.1f -> 0 + disable interaction", c.constant);
+    // 1) 整条隐身 + 禁交互（alpha=0 移出命中测试，绝不截走下方聊天窗触摸）
+    SSCollapseTopFuncList(tv);
+
+    // 2) 禁掉内部 collectionView 的横向滚动/翻页（防右滑露出第二页 掷骰子/AI礼物/猜拳）
+    //    SAKeyboardTopFuncListView 持有 collectionView 属性（UICollectionView）；它重写了
+    //    setHidden:，所以容器本身用 alpha=0 而非 setHidden:，collectionView 不受影响照常 hidden。
+    id cv = nil;
+    if ([tv respondsToSelector:@selector(collectionView)]) cv = [tv collectionView];
+    if (!cv && [tv respondsToSelector:@selector(valueForKey:)]) {
+        @try { cv = [tv valueForKey:@"collectionView"]; } @catch (id e) { cv = nil; }
+    }
+    if (cv) {
+        if ([cv respondsToSelector:@selector(setScrollEnabled:)])          [cv setScrollEnabled:NO];
+        if ([cv respondsToSelector:@selector(setBounces:)])                [cv setBounces:NO];
+        if ([cv respondsToSelector:@selector(setUserInteractionEnabled:)]) [cv setUserInteractionEnabled:NO];
+        if ([cv respondsToSelector:@selector(setHidden:)])                 [cv setHidden:YES];
+    }
+
+    // 3) 塌掉「真正」的高度约束：self 上的 + superview 上引用 self 的，都置 0（清空白占位）。
+    //    之前只在 self.constraints 里找，若约束装在 superview 上（或 secondItem==self）就漏了，
+    //    导致高度塌不掉、留一条空白。这里两处都查，且每次 layout 重应用（防 Soul 重置）。
+    for (NSLayoutConstraint *c in tv.constraints) {
+        if (c.firstAttribute == NSLayoutAttributeHeight && fabs(c.constant) > 0.5) {
+            c.constant = 0.0;
+            SSLog(@"topFunc: collapse self height -> 0");
+        }
+    }
+    if (tv.superview) {
+        for (NSLayoutConstraint *c in tv.superview.constraints) {
+            if (((c.firstItem == tv && c.firstAttribute == NSLayoutAttributeHeight) ||
+                 (c.secondItem == tv && c.secondAttribute == NSLayoutAttributeHeight)) &&
+                fabs(c.constant) > 0.5) {
                 c.constant = 0.0;
-                break;
+                SSLog(@"topFunc: collapse superview height ref -> 0");
             }
         }
-        tv.userInteractionEnabled = NO;
     }
 }
 
@@ -1475,7 +1465,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          NO);   // 日志默认关（干净版）；排查时 cfg 写 log=1
 
-        SSLog(@"=== SoulSlim v1.32.2 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.33.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
@@ -1504,12 +1494,6 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         // 聊天列表补救重载
         SSHook(SSClass(@"SOChatListViewController"), @"viewDidAppear:",
                (IMP)&hook_chatList_viewDidAppear_thenReload, (IMP *)&gOrigChatListViewDidAppear);
-
-        // 聊天列表点头像 → 进私聊（v1.32.2）：真入口是 meetTap（手势 action），直接调 chatBlock
-        SSHook(SSClass(@"SOChatListTableViewCell"), @"tapHead",
-               (IMP)&hook_tapHead, (IMP *)&orig_tapHead);
-        SSHook(SSClass(@"SOChatListTableViewCell"), @"meetTap",
-               (IMP)&hook_meetTap, (IMP *)&orig_meetTap);
 
         // 禁用单聊页「右滑进入对方空间」
         Class pcvc = SSClass(@"SOPrivateChatViewController");
