@@ -1,14 +1,19 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.32.1 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.32.2 (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
-//  ── v1.32.0 / v1.32.1：聊天列表「点头像」改为进私聊 ──
+//  ── v1.32.0 / v1.32.1 / v1.32.2：聊天列表「点头像」改为进私聊 ──
 //    【需求】聊天列表 cell 点名字/聊天内容进私聊，但点头像会进对方空间；老板要求点头像也进私聊。
 //    【v1.32.0 初版（失败）】hook tapHead 重定向去调 didSelectRowAtIndexPath:，但该路对部分
 //      会话类型仍按类型分支、未稳定进私聊，实测头像仍进空间。
-//    【v1.32.1 修复】反汇编确认 tapHead 内部按「会话类型」分支：普通聊天调 chatBlock（进私聊）、
-//      meet/匹配类调 headBlock（进对方空间）。于是直接调 chatBlock（与内容/行点击进私聊同源），
-//      不再绕 tableView/didSelect，头像一律进私聊。chatBlock 为 nil 才回退原逻辑。
+//    【v1.32.1（失败）】以为 tapHead 是头像入口，直接调 chatBlock。实测老板装上仍进空间
+//      —— 拉回设备 dylib 用 Python 校验确认装的确实是 v1.32.1（没装错版本），问题在 hook 错了方法。
+//    【v1.32.2 真因定位+修复】自写脚本遍历 createUI 的所有 initWithTarget:action:，定位头像
+//      手势的真实 action 是 `meetTap`（UITapGestureRecognizer 绑在 headPortraitView），**不是
+//      tapHead**。tapHead 是没人调用的死入口（头像根本不走它），所以前两版都无效。meetTap 内部
+//      按会话类型分支（普通→chatBlock 进私聊 / meet→headBlock 进空间 / 群→chatRoomBlock）。
+//      故 v1.32.2 直接 hook meetTap，调 chatBlock（与内容/行点击进私聊同源），所有分支一律进私聊；
+//      chatBlock 为 nil 才回退原逻辑。保留 hook_tapHead 作双保险（理论上不可达）。
 //    【说明】AI 小助手提示条（「小助手将提供实时聊天建议」）老板已在 App 内找到开关手动关闭，
 //      本插件不再处理。
 //
@@ -1259,26 +1264,37 @@ static void hook_chatList_viewDidAppear_thenReload(id self, SEL _cmd, BOOL anima
     }
 }
 
-#pragma mark - 聊天列表点头像 → 进私聊（v1.32.0 / 修复于 v1.32.1）
+#pragma mark - 聊天列表点头像 → 进私聊（v1.32.0 / 真因定位+修复于 v1.32.2）
 
-// 默认：点名字/聊天内容走 VC 的 didSelectRowAtIndexPath: 进私聊；点头像走 cell 自己的
-// tapHead。反汇编确认 tapHead 内部按「会话类型」分支：普通聊天调 chatBlock（进私聊）、
-// meet/匹配类调 headBlock（进对方空间）。所以头像点下去进不进空间，取决于会话类型。
-// 老板要求「头像一律进私聊」——最简单且最稳的做法：hook tapHead，直接调 chatBlock
-// （与内容/行点击进私聊同一条通道，tapHead 自己内部进私聊分支用的就是它），不再绕
-// tableView/didSelect。chatBlock 为 nil（理论上不会，tapHead 内部也在用）才回退原逻辑。
+// ⚠️ 真因（v1.32.2）：头像点击的真实入口是 `meetTap`（UITapGestureRecognizer 的 action，
+//   在 createUI 里绑定到头像 headPortraitView），**不是** `tapHead`。v1.32.0/1.32.1 hook 的
+//   tapHead 是个没人调用的死入口（实测头像根本不走它），所以两版都不生效。
+//   `meetTap` 内部按会话类型分支：普通聊天调 chatBlock（进私聊）、meet/匹配调 headBlock
+//   （进对方空间）、群聊调 chatRoomBlock。老板要求「点头像一律进私聊」——
+//   最简单且最稳：hook meetTap，直接调 chatBlock（与内容/行点击进私聊同源），覆盖所有分支。
+//   chatBlock 为 nil（理论上不会发生）才回退原逻辑。保留 hook_tapHead 作双保险。
 static void (*orig_tapHead)(id, SEL);
 static void hook_tapHead(id self, SEL _cmd) {
     SEL chatSel = NSSelectorFromString(@"chatBlock");
     if ([self respondsToSelector:chatSel]) {
         id chatBlock = ((id (*)(id, SEL))objc_msgSend)(self, chatSel);
+        if (chatBlock) { ((void (^)(void))chatBlock)(); SSLog(@"avatar_tap: tapHead -> chatBlock"); return; }
+    }
+    if (orig_tapHead) orig_tapHead(self, _cmd);
+}
+
+static void (*orig_meetTap)(id, SEL);
+static void hook_meetTap(id self, SEL _cmd) {
+    SEL chatSel = NSSelectorFromString(@"chatBlock");
+    if ([self respondsToSelector:chatSel]) {
+        id chatBlock = ((id (*)(id, SEL))objc_msgSend)(self, chatSel);
         if (chatBlock) {
             ((void (^)(void))chatBlock)();
-            SSLog(@"avatar_tap: invoked chatBlock (enter private chat)");
+            SSLog(@"avatar_tap: meetTap -> invoked chatBlock (enter private chat)");
             return;
         }
     }
-    if (orig_tapHead) orig_tapHead(self, _cmd);
+    if (orig_meetTap) orig_meetTap(self, _cmd);
 }
 
 #pragma mark - 禁用「单聊页右滑进入对方空间」
@@ -1459,7 +1475,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          NO);   // 日志默认关（干净版）；排查时 cfg 写 log=1
 
-        SSLog(@"=== SoulSlim v1.32.1 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.32.2 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
@@ -1489,9 +1505,11 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(SSClass(@"SOChatListViewController"), @"viewDidAppear:",
                (IMP)&hook_chatList_viewDidAppear_thenReload, (IMP *)&gOrigChatListViewDidAppear);
 
-        // 聊天列表点头像 → 进私聊（v1.32.1）：hook tapHead 直接调 chatBlock（进私聊通道）
+        // 聊天列表点头像 → 进私聊（v1.32.2）：真入口是 meetTap（手势 action），直接调 chatBlock
         SSHook(SSClass(@"SOChatListTableViewCell"), @"tapHead",
                (IMP)&hook_tapHead, (IMP *)&orig_tapHead);
+        SSHook(SSClass(@"SOChatListTableViewCell"), @"meetTap",
+               (IMP)&hook_meetTap, (IMP *)&orig_meetTap);
 
         // 禁用单聊页「右滑进入对方空间」
         Class pcvc = SSClass(@"SOPrivateChatViewController");
