@@ -1,8 +1,20 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.33.2 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.33.3 (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
-//  ── v1.33.2：高度归零实证修复（设备 diag 实锤，v1.33.1 为什么没归零）──
+//  ── v1.33.3：回退高度归零 + 删诊断日志（老板拍板，输入框必须正常）──
+//    三轮实测（v1.33.0 → 1.33.1 → 1.33.2）结论：
+//      · 左右滑动/点击失效（容器 alpha=0 + 禁交互 + 禁 collectionView 滚动）—— 稳；
+//      · 高度归零一做就卡输入框：v1.33.2 每轮直接改 frame.height=0 + setNeedsLayout 与
+//        Auto Layout 约束（height==44 + bottom 锚输入框 top+1）反复冲突，实测点不动。
+//    老板拍板：**高度不归零了（白条可接受），输入框必须正常**。
+//    本版：① 高度逻辑回到 v1.33.1「解析一次、置一次 constant」，不每轮重应用、不直接改
+//    frame、不 setNeedsLayout、不校验约束对象 —— 与布局系统零冲突；② v1.33.1 的无条件
+//    诊断 dump（SSDiag，实锤 height==44 就在 self.constraints、真因是改 constant 不触发
+//    重排）使命完成，**整段删除**，不再往设备写诊断日志；③ CPU 优化全部保留（本线重点）：
+//    精确命中零递归 + 标签缓存 + 角色快路径 + bringSubviewToFront 守卫。
+//
+//  ── v1.33.2：高度归零实证修复（已回退，仅存档）──
 //    v1.33.1 诊断 dump（无条件落盘）抓到铁证：容器约束其实是
 //      · `self` 上：`SAKeyboardTopFuncListView.height == 44`（Masonry 约束）；
 //      · `superview` 上：`container.left == parent.left` + `container.bottom == 输入框.top + 1`
@@ -1449,40 +1461,20 @@ static void hook_gcKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc)
 static void (*orig_vrKb_request)(id, SEL, id);
 static void hook_vrKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc) return; orig_vrKb_request(self, _cmd, text); }
 
-#pragma mark - 快捷功能条（整条隐藏：精确命中零递归 + 高度阶梯式塌陷）
+#pragma mark - 快捷功能条（整条隐藏：精确命中零递归，v1.33.3 回退版）
 
-// 诊断专用：**无条件落盘**（不依赖 log=1），用于把「高度到底由谁决定」的运行时实锤抓回来。
-// 静态分析已确认：SAKeyboardTopFuncListView 自身没有高度约束（collectionView 是
-// `.edges.equalTo(容器)` 钉上去的，setViewHeight: 只往 ivar 存了个 float，不碰任何约束），
-// 所以容器高度只能由**父容器**决定 —— 到底是 height 约束、top/bottom 定位、还是 stack view，
-// 必须运行时看，不能猜。
-static void SSDiag(NSString *s) {
-    NSString *line = [NSString stringWithFormat:@"[SoulSlim][diag] %@\n", s];
-    FILE *f = fopen(SSLogPath().UTF8String, "a");
-    if (f) { fputs(line.UTF8String, f); fclose(f); }
-}
-
-static void SSDiagTopFunc(UIView *tv) {
-    SSDiag([NSString stringWithFormat:@"self %@ f=%@ a=%.2f ui=%d",
-            NSStringFromClass([tv class]), NSStringFromCGRect(tv.frame), tv.alpha,
-            (int)tv.userInteractionEnabled]);
-    UIView *p = tv;
-    for (int i = 1; i <= 3; i++) {
-        p = p.superview;
-        if (!p) break;
-        SSDiag([NSString stringWithFormat:@"parent+%d %@ f=%@", i,
-                NSStringFromClass([p class]), NSStringFromCGRect(p.frame)]);
-    }
-    // 把 self / superview 里「涉及本容器」的约束全打出来（一眼看出高度谁在管）
-    for (int i = 0; i <= 1; i++) {
-        UIView *pool = (i == 0) ? tv : tv.superview;
-        if (!pool) continue;
-        for (NSLayoutConstraint *c in pool.constraints) {
-            if (c.firstItem == tv || c.secondItem == tv)
-                SSDiag([NSString stringWithFormat:@"con[%s] %@", i ? "super" : "self", c.description]);
-        }
-    }
-}
+// v1.33.3（老板决策，基于实测）：
+//   · v1.33.0/1.33.1/1.33.2 三轮实测结论 —— 左右滑动/点击失效（alpha=0 + 禁交互 + 禁
+//     collectionView 滚动）稳；但**高度归零一做就卡输入框**：v1.33.2 每轮直接改
+//     frame.height=0 + setNeedsLayout 与 Auto Layout 约束（height==44 + bottom 锚输入框）
+//     反复冲突，实测输入框点不动。老板拍板：**高度不归零了，留白条可接受，输入框必须正常**。
+//   · 因此本版高度逻辑回到 v1.33.1：解析一次、把 height 约束 constant 置 0（能塌则塌、
+//     塌不掉就留白条），**不每轮重应用、不直接改 frame、不 setNeedsLayout、不校验约束对象**
+//     —— 与布局系统零冲突，输入框不再被搞崩。
+//   · v1.33.1 加的无条件诊断 dump（SSDiag）已抓到实锤（height==44 就在 self.constraints、
+//     真因是改 constant 不触发重排），使命完成，**整段删除**，不再往设备写任何诊断日志。
+//   · CPU 优化全部保留（这才是本线的重点）：精确命中零递归 + 标签缓存 + 角色快路径 +
+//     bringSubviewToFront 守卫。
 
 // v1.33.1 精确化（CPU）：
 //   · **删掉 v1.33.0 的递归 SSCollapseTopFuncList** —— 它每轮 layout 都遍历整棵子树，
@@ -1509,18 +1501,13 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
         sTopFuncHC       = nil;
         sTopFuncResolved = NO;
         sTopFuncBotShift = NO;
-        SSDiagTopFunc(tv);                 // 一次性诊断：父链 + 涉及本容器的全部约束
     }
 
-    // ── 高度塌陷（解析一次 + **每轮重应用**，v1.33.2 实证修复）──────────────
-    //     v1.33.1 的 bug（设备 diag 实锤）：height==44 约束明明就在 self.constraints 里、
-    //     也找到了并置 0，但高度就是不变。根因：**改 constraint.constant 不会自动重排** ——
-    //     Auto Layout 只在下一轮布局时才读 constant，改完不 setNeedsLayout、Soul 也不再
-    //     触发布局 ⇒ frame 永远停在 44。
-    //     v1.33.2 修法（三管齐下）：
-    //       ① 每轮都把 constant 压回 0（Soul 若重置就再压，幂等写入零开销）；
-    //       ② 每轮直接改 frame.height=0 —— 视觉立即生效，不等布局周期；
-    //       ③ setNeedsLayout 让下一轮布局按 constant=0 重算，与 frame 一致（防闪）。
+    // ── 高度塌陷（解析一次，v1.33.3 回退版）──────────────────────────────────
+    //     v1.33.2 教训（老板实测）：每轮直接改 frame.height=0 + setNeedsLayout 与
+    //     Auto Layout 约束（height==44 + bottom 锚输入框）反复冲突 ⇒ 输入框点不动。
+    //     本版只解析一次、置一次 constant，之后不再碰布局 —— 白条留着也无妨，
+    //     输入框必须正常（老板拍板）。v1.33.1 实测本逻辑滑动/点击全失效、输入框正常。
     if (!sTopFuncResolved) {
         sTopFuncResolved = YES;
         // ① 优先找 height 约束（self 上，或 superview 上引用 self 的）
@@ -1537,7 +1524,12 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
                 }
             }
         }
-        if (!sTopFuncHC && !sTopFuncBotShift && tv.superview && tv.frame.size.height > 0.5) {
+        if (sTopFuncHC) {
+            if (fabs(sTopFuncHC.constant) > 0.5) {
+                SSLog(@"topFunc: collapse height %.1f -> 0（仅置一次，不每轮重应用）", sTopFuncHC.constant);
+                sTopFuncHC.constant = 0.0;
+            }
+        } else if (!sTopFuncBotShift && tv.superview && tv.frame.size.height > 0.5) {
             // ② 没有 height 约束 ⇒ 容器是被 top/bottom 定位的。把 bottom 约束的 constant
             //    上移「当前高度」，等价于把高度变成 0（不动 top，聊天窗口随之顶上来）。
             //    注意方向：firstItem==tv 时 constant 要减；secondItem==tv 时要加。
@@ -1555,37 +1547,8 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
             }
         }
         if (!sTopFuncHC && !sTopFuncBotShift)
-            SSLog(@"topFunc: NO height/bottom con found — 高度可能由 stack view 或 frame 布局决定（看 diag）");
+            SSLog(@"topFunc: NO height/bottom con found — 高度可能由 stack view 或 frame 布局决定");
     }
-    // 每轮重应用：height 约束压 0（Soul 重置就再压）
-    // 防 Soul 用 Masonry remakeConstraints 换掉约束对象：缓存的旧对象一旦不在
-    // tv.constraints 里就失效了（改它没用）⇒ 每轮 containsObject 校验一次，不在就重新找。
-    if (sTopFuncHC && ![tv.constraints containsObject:sTopFuncHC]) {
-        sTopFuncHC = nil;
-        for (NSLayoutConstraint *c in tv.constraints) {
-            if (c.firstItem != tv && c.secondItem != tv) continue;
-            if (c.firstAttribute == NSLayoutAttributeHeight ||
-                c.secondAttribute == NSLayoutAttributeHeight) {
-                sTopFuncHC = c;
-                SSLog(@"topFunc: height con 被换过，重新解析: %@", c.description);
-                break;
-            }
-        }
-    }
-    if (sTopFuncHC && fabs(sTopFuncHC.constant) > 0.5) {
-        sTopFuncHC.constant = 0.0;
-        SSLog(@"topFunc: re-collapse height -> 0 (每轮重应用)");
-    }
-    // 直接改 frame：不等布局周期，视觉立即归零（幂等：已是 0 就不写）
-    if (tv.frame.size.height > 0.5) {
-        CGRect f = tv.frame;
-        f.size.height = 0.0;
-        tv.frame = f;
-        SSLog(@"topFunc: frame height -> 0 (直接改，不等布局)");
-    }
-    // 通知布局系统按新 constant 重算（下一轮与 frame 一致，不会闪）
-    if (sTopFuncHC) [tv setNeedsLayout];
-
     // ── 精确隐身 + 禁交互（O(1)，整棵子树一并失效，无需递归）─────────────────
     if (tv.alpha != 0.0f) tv.alpha = 0.0f;
     if (tv.userInteractionEnabled) tv.userInteractionEnabled = NO;
@@ -1634,7 +1597,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          NO);   // 日志默认关（干净版）；排查时 cfg 写 log=1
 
-        SSLog(@"=== SoulSlim v1.33.2 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.33.3 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
