@@ -1399,7 +1399,8 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
     //    SAKeyboardTopFuncListView 持有 collectionView 属性（UICollectionView）；它重写了
     //    setHidden:，所以容器本身用 alpha=0 而非 setHidden:，collectionView 不受影响照常 hidden。
     id cv = nil;
-    if ([tv respondsToSelector:@selector(collectionView)]) cv = [tv collectionView];
+    SEL cvSel = NSSelectorFromString(@"collectionView");
+    if ([tv respondsToSelector:cvSel]) cv = [tv performSelector:cvSel];
     if (!cv && [tv respondsToSelector:@selector(valueForKey:)]) {
         @try { cv = [tv valueForKey:@"collectionView"]; } @catch (id e) { cv = nil; }
     }
