@@ -1,6 +1,29 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.33.3 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.34.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.34.0：根治「Soul未成年模式」弹窗 + 快捷条 collectionView 再精确化（CPU）──
+//    · 弹窗根治（老板需求：每次启动都弹的「Soul未成年模式」伞图弹窗必须干掉）：
+//      静态分析实锤（Soul_New 反汇编）：Soul 内部把「未成年模式」叫 Young。
+//      弹窗链路：-[SOMainSquareViewController showYoungAlertWithCompletion:] 按
+//      youngModel（YoungConfigModel）分四路 —— globalBeLimited / isSubmitTeenMeasure×
+//      isPopTeenWindow 组合，最终落到 showYoungPopViewWithCompletion:useGlobalQ:（加载
+//      服务端下发的 teenageModelText + teenageModeImageUrl，正是伞图+文案）和
+//      showPopViewWithCompletion:（通用弹窗路由，teen window 类型）。
+//      本版五处精确命中（全部 no-op，不动通用弹窗路由本身，其他弹窗零影响）：
+//        ① showYoungAlert                          → 吞
+//        ② showYoungAlertWithCompletion:           → 吞
+//        ③ showYoungPopViewWithCompletion:         → 吞
+//        ④ showYoungPopViewWithCompletion:useGlobalQ: → 吞
+//        ⑤ -[YoungConfigModel setIsPopTeenWindow:] → 强制 NO（teen window 在弹窗路由
+//          的候选集里就进不去，双保险）
+//      无开关、无条件直接生效（与插件其他功能一致）。
+//    · 快捷条 collectionView 再精确化（CPU，老板要求继续压缩开销）：
+//      v1.33.3 每轮 layoutSubviews 都 NSSelectorFromString + respondsToSelector +
+//      performSelector + 3 次 respondsToSelector+set —— 键盘路径 layout 极频繁，纯浪费。
+//      本版：SEL 进程内只查一次（interned）；collectionView 弱引用按容器实例缓存、
+//      禁滚动/禁交互**只在实例首次解析时应用一次**（alpha=0 已让整树不可见，Soul 无缘由
+//      再去重开一个不可见 collection 的滚动；若实测右滑复露第二页则回退为每轮应用）。
 //
 //  ── v1.33.3：回退高度归零 + 删诊断日志（老板拍板，输入框必须正常）──
 //    三轮实测（v1.33.0 → 1.33.1 → 1.33.2）结论：
@@ -1461,6 +1484,46 @@ static void hook_gcKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc)
 static void (*orig_vrKb_request)(id, SEL, id);
 static void hook_vrKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc) return; orig_vrKb_request(self, _cmd, text); }
 
+#pragma mark - 「Soul未成年模式」弹窗根治（young 系列精确命中，v1.34.0）
+
+// 链路（Soul_New 反汇编实锤）：Soul 内部把未成年模式叫 Young。
+//   -[SOMainSquareViewController showYoungAlertWithCompletion:]
+//     ├─ youngModel.globalBeLimited                → showYoungPopViewWithCompletion:
+//     ├─ isSubmitTeenMeasure && !isPopTeenWindow   → showYoungPopViewWithCompletion:
+//     ├─ isSubmitTeenMeasure &&  isPopTeenWindow   → showPopViewWithCompletion:（teen window）
+//     └─ isSubmitTeenMeasure == 0                  → 全局告警（type 999，服务端开关门控）
+//   -[SOMainSquareViewController showYoungPopViewWithCompletion:useGlobalQ:]
+//       加载服务端 teenageModelText + teenageModeImageUrl —— 正是伞图+文案的那个弹窗。
+// 做法：young 呈现入口全部 no-op（completion 是弹窗消失回调，弹窗根本不弹，无需回调），
+//       另把 YoungConfigModel.isPopTeenWindow 钉死 NO，让通用弹窗路由的候选集里进不去
+//       teen window。不碰 showPopViewWithCompletion: 本身 —— 绑定手机/公告等正常弹窗零影响。
+static void (*orig_msYoungAlert)(id, SEL);
+static void hook_msYoungAlert(id self, SEL _cmd) {
+    SSLogOnce(@"teen_pop", @"blocked showYoungAlert");
+    return;
+}
+static void (*orig_msYoungAlertC)(id, SEL, id);
+static void hook_msYoungAlertC(id self, SEL _cmd, id completion) {
+    SSLogOnce(@"teen_pop", @"blocked showYoungAlertWithCompletion:");
+    return;
+}
+static void (*orig_msYoungPopC)(id, SEL, id);
+static void hook_msYoungPopC(id self, SEL _cmd, id completion) {
+    SSLogOnce(@"teen_pop", @"blocked showYoungPopViewWithCompletion:");
+    return;
+}
+static void (*orig_msYoungPopCQ)(id, SEL, id, BOOL);
+static void hook_msYoungPopCQ(id self, SEL _cmd, id completion, BOOL useGlobalQ) {
+    SSLogOnce(@"teen_pop", @"blocked showYoungPopViewWithCompletion:useGlobalQ:");
+    return;
+}
+static void (*orig_setIsPopTeenWindow)(id, SEL, BOOL);
+static void hook_setIsPopTeenWindow(id self, SEL _cmd, BOOL v) {
+    // 钉死 NO：YoungConfigModel.isPopTeenWindow 是 teen window 进通用弹窗路由候选集的开关，
+    // 直接置 NO，让弹窗路由永远选不到 teen window（与上面四个 young 呈现入口 no-op 双保险）。
+    orig_setIsPopTeenWindow(self, _cmd, NO);
+}
+
 #pragma mark - 快捷功能条（整条隐藏：精确命中零递归，v1.33.3 回退版）
 
 // v1.33.3（老板决策，基于实测）：
@@ -1488,6 +1551,8 @@ static __weak UIView             *sTopFuncOwner    = nil;  // 上次处理的容
 static __weak NSLayoutConstraint *sTopFuncHC       = nil;  // 容器高度约束（缓存）
 static BOOL                       sTopFuncResolved = NO;   // 高度约束已解析过
 static BOOL                       sTopFuncBotShift = NO;   // 已用 bottom 约束塌过（防重复累减）
+static SEL                        sCVSel           = NULL; // "collectionView"（SEL 进程内 interned，只查一次）
+static __weak id                  sTopFuncCV       = nil;  // 容器内部 collectionView（按实例缓存，禁滚动只应用一次）
 
 static void (*orig_topFuncList_layoutSubviews)(id, SEL);
 static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
@@ -1501,6 +1566,7 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
         sTopFuncHC       = nil;
         sTopFuncResolved = NO;
         sTopFuncBotShift = NO;
+        sTopFuncCV       = nil;
     }
 
     // ── 高度塌陷（解析一次，v1.33.3 回退版）──────────────────────────────────
@@ -1554,12 +1620,19 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
     if (tv.userInteractionEnabled) tv.userInteractionEnabled = NO;
 
     // ── 精确禁掉内部 collectionView 的横向滚动/翻页（防右滑露出第二页）────────
-    SEL cvSel = NSSelectorFromString(@"collectionView");
-    if ([tv respondsToSelector:cvSel]) {
-        id cv = [tv performSelector:cvSel];
-        if ([cv respondsToSelector:@selector(setScrollEnabled:)])          [cv setScrollEnabled:NO];
-        if ([cv respondsToSelector:@selector(setBounces:)])                [cv setBounces:NO];
-        if ([cv respondsToSelector:@selector(setUserInteractionEnabled:)]) [cv setUserInteractionEnabled:NO];
+    //    SEL 进程内只查一次（interned）；collectionView 弱引用按容器实例缓存，
+    //    禁滚动/禁交互只在实例首次解析时应用一次（键盘路径 layout 极频繁，
+    //    原来每轮 NSSelectorFromString+performSelector×4 是纯浪费）。
+    if (!sCVSel) sCVSel = NSSelectorFromString(@"collectionView");
+    id cv = sTopFuncCV;
+    if (!cv && [tv respondsToSelector:sCVSel]) {
+        cv = [tv performSelector:sCVSel];
+        if (cv) {
+            sTopFuncCV = cv;
+            if ([cv respondsToSelector:@selector(setScrollEnabled:)])          [cv setScrollEnabled:NO];
+            if ([cv respondsToSelector:@selector(setBounces:)])                [cv setBounces:NO];
+            if ([cv respondsToSelector:@selector(setUserInteractionEnabled:)]) [cv setUserInteractionEnabled:NO];
+        }
     }
 }
 
@@ -1597,7 +1670,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          NO);   // 日志默认关（干净版）；排查时 cfg 写 log=1
 
-        SSLog(@"=== SoulSlim v1.33.3 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.34.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
@@ -1653,5 +1726,14 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
 
         Class topFuncView = SSClass(@"SAKeyboardTopFuncListView");
         SSHook(topFuncView, @"layoutSubviews", (IMP)&hook_topFuncList_layoutSubviews, (IMP *)&orig_topFuncList_layoutSubviews);
+
+        // 「Soul未成年模式」弹窗根治（young 系列 four 入口 no-op + isPopTeenWindow 钉死 NO）
+        Class msVC = SSClass(@"SOMainSquareViewController");
+        SSHook(msVC, @"showYoungAlert",                              (IMP)&hook_msYoungAlert,   (IMP *)&orig_msYoungAlert);
+        SSHook(msVC, @"showYoungAlertWithCompletion:",               (IMP)&hook_msYoungAlertC,  (IMP *)&orig_msYoungAlertC);
+        SSHook(msVC, @"showYoungPopViewWithCompletion:",             (IMP)&hook_msYoungPopC,    (IMP *)&orig_msYoungPopC);
+        SSHook(msVC, @"showYoungPopViewWithCompletion:useGlobalQ:",  (IMP)&hook_msYoungPopCQ,   (IMP *)&orig_msYoungPopCQ);
+        Class youngCfg = SSClass(@"YoungConfigModel");
+        SSHook(youngCfg, @"setIsPopTeenWindow:",                     (IMP)&hook_setIsPopTeenWindow, (IMP *)&orig_setIsPopTeenWindow);
     }
 }
