@@ -1820,7 +1820,6 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(msVC, @"globalAlertQueueShowYoungAnwserPageWithCompletion:alertItem:closeHandler:", (IMP)&hook_msGlobalAnswerQ, NULL);
         SSHook(msVC, @"showNewTeenagerNotionGuideWithCompletion:",           (IMP)&hook_msNewGuide,    NULL);
         // 私聊页 / 账号全局 的青少年提醒呈现入口（偶发弹窗的另一来源）
-        Class pcvc = SSClass(@"SOPrivateChatViewController");
         SSHook(pcvc, @"showTeenagerModeAlert",                    (IMP)&hook_pcTeenAlert,    NULL);
         SSHook(pcvc, @"showVirtualChatTeenRestrictAlertIfNeeded", (IMP)&hook_pcTeenRestrict, NULL);
         Class acctMgr = SSClass(@"SOAccountGlobalBusinessManager");
