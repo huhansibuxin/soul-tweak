@@ -1,6 +1,14 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.34.1 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.34.2 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.34.2：删除未成年拦截轨迹日志（正式版，此后零写盘）──
+//    · 背景：v1.34.1 的常开拦截轨迹已实测确证防护生效——私聊页 showTeenagerModeAlert /
+//      showVirtualChatTeenRestrictAlertIfNeeded 被持续 BLOCK（每 2~3 秒一对），伞图弹窗不再出现。
+//      目的已达，无需再留痕。
+//    · 改动：整段轨迹日志代码（SSTeenTrail / SSTeenFormatter / 全部 BLOCK 与 GUARD_ACTIVE 埋点）
+//      全部删除；拦截本身（no-op hook）完全保持不动。此后 teen 拦截零日志、零磁盘 IO。
+//      常规诊断日志仍由 soulslim.cfg 的 log=1 控制（默认关）。
 //
 //  ── v1.34.1：未成年弹窗覆盖补全 + 常开「拦截轨迹」日志（确证弹窗已死）──
 //    · 背景：v1.34.0 只 hook 了 SOMainSquareViewController 的 4 个公开呈现入口，但静态枚举
@@ -20,6 +28,7 @@
 //      [SoulSlim][teen] <ts> GUARD_ACTIVE，每次拦截到一次弹窗呈现写
 //      [SoulSlim][teen] <ts> BLOCK <方法名>。打开 Documents/soulslim.log 即可看到防护已装 +
 //      历史拦截留痕；弹窗偶发触发必留痕、而弹窗不再出现 = 实锤。
+//      （v1.34.2 已确认防护生效，该轨迹日志连同埋点全部删除，拦截逻辑不变。）
 //
 //  ── v1.34.0：根治「Soul未成年模式」弹窗 + 快捷条 collectionView 再精确化（CPU）──
 //    · 弹窗根治（老板需求：每次启动都弹的「Soul未成年模式」伞图弹窗必须干掉）：
@@ -502,28 +511,6 @@ static void SSLogOnce(NSString *key, NSString *fmt, ...) {
     NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     SSLog(@"[%@] %@", key, msg);
-}
-
-// ── 未成年弹窗「拦截轨迹」：常开日志（v1.34.1）──
-// 这个弹窗是偶发触发（不是每次都弹），光靠 no-op 用户看不出到底干没干掉。
-// 因此单独写一条「常开」轨迹：不论 soulslim.cfg 里 log=0 还是 1，只要拦截到一次弹窗呈现
-// 就追加一行时间戳；并在 dylib 装载时写一条 GUARD_ACTIVE，让用户打开 Documents/soulslim.log
-// 立刻能看到防护已生效 + 历史拦截记录。触发偶发，IO 可忽略。
-static NSDateFormatter *SSTeenFormatter(void) {
-    static NSDateFormatter *f = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        f = [[NSDateFormatter alloc] init];
-        [f setDateFormat:@"yyyy-MM-dd HH:mm:ss"];
-    });
-    return f;
-}
-static void SSTeenTrail(NSString *tag, NSString *detail) {
-    NSString *ts  = [SSTeenFormatter() stringFromDate:[NSDate date]];
-    NSString *line = [NSString stringWithFormat:@"[SoulSlim][teen] %@ %@ %@\n",
-                     ts, tag, detail ?: @""];
-    FILE *f = fopen(SSLogPath().UTF8String, "a");
-    if (f) { fputs(line.UTF8String, f); fclose(f); }
 }
 
 #pragma mark - 工具
@@ -1540,22 +1527,18 @@ static void hook_vrKb_request(id self, SEL _cmd, id text) { if (kHideEmojiAssoc)
 //       teen window。不碰 showPopViewWithCompletion: 本身 —— 绑定手机/公告等正常弹窗零影响。
 static void (*orig_msYoungAlert)(id, SEL);
 static void hook_msYoungAlert(id self, SEL _cmd) {
-    SSTeenTrail(@"BLOCK", @"SOMainSquareViewController.showYoungAlert");
     return;
 }
 static void (*orig_msYoungAlertC)(id, SEL, id);
 static void hook_msYoungAlertC(id self, SEL _cmd, id completion) {
-    SSTeenTrail(@"BLOCK", @"SOMainSquareViewController.showYoungAlertWithCompletion:");
     return;
 }
 static void (*orig_msYoungPopC)(id, SEL, id);
 static void hook_msYoungPopC(id self, SEL _cmd, id completion) {
-    SSTeenTrail(@"BLOCK", @"SOMainSquareViewController.showYoungPopViewWithCompletion:");
     return;
 }
 static void (*orig_msYoungPopCQ)(id, SEL, id, BOOL);
 static void hook_msYoungPopCQ(id self, SEL _cmd, id completion, BOOL useGlobalQ) {
-    SSTeenTrail(@"BLOCK", @"SOMainSquareViewController.showYoungPopViewWithCompletion:useGlobalQ:");
     return;
 }
 static void (*orig_setIsPopTeenWindow)(id, SEL, BOOL);
@@ -1569,37 +1552,37 @@ static void hook_setIsPopTeenWindow(id self, SEL _cmd, BOOL v) {
 // 静态枚举 Soul_New 发现，除上面 4 个公开入口外，还有别的类/内部方法会直接呈现青少年提醒，
 // 这正是「偶尔才弹」的另一来源。全部 no-op（实名认证弹窗 showYoungRealPopVC 属另一合规流程，不碰）。
 static void hook_msYoungInternal(id self, SEL _cmd) {
-    SSTeenTrail(@"BLOCK", @"SOMainSquareViewController._showYoungAlert"); return;
+    return;
 }
 static void hook_msReadyShow(id self, SEL _cmd, id a) {
-    SSTeenTrail(@"BLOCK", @"SOMainSquareViewController.readyToShowYoungAlertView:"); return;
+    return;
 }
 static void hook_msReadyShowQ(id self, SEL _cmd, id a, BOOL q) {
-    SSTeenTrail(@"BLOCK", @"SOMainSquareViewController.readyToShowYoungAlertView:useGlobalQ:"); return;
+    return;
 }
 static void hook_msGlobalAlertQ(id self, SEL _cmd, id a, id b, id c) {
-    SSTeenTrail(@"BLOCK", @"SOMainSquareViewController.globalAlertQueueShowYoungAlert:alertItem:closeHandler:"); return;
+    return;
 }
 static void hook_msGlobalNotionQ(id self, SEL _cmd, id a, id b, id c) {
-    SSTeenTrail(@"BLOCK", @"SOMainSquareViewController.globalQueueShowTeenagerNotionPopupView:alertItem:closeHandler:"); return;
+    return;
 }
 static void hook_msGlobalAnswerQ(id self, SEL _cmd, id a, id b, id c) {
-    SSTeenTrail(@"BLOCK", @"SOMainSquareViewController.globalAlertQueueShowYoungAnwserPageWithCompletion:alertItem:closeHandler:"); return;
+    return;
 }
 static void hook_msNewGuide(id self, SEL _cmd, id completion) {
-    SSTeenTrail(@"BLOCK", @"SOMainSquareViewController.showNewTeenagerNotionGuideWithCompletion:"); return;
+    return;
 }
 static void hook_pcTeenAlert(id self, SEL _cmd) {
-    SSTeenTrail(@"BLOCK", @"SOPrivateChatViewController.showTeenagerModeAlert"); return;
+    return;
 }
 static void hook_pcTeenRestrict(id self, SEL _cmd) {
-    SSTeenTrail(@"BLOCK", @"SOPrivateChatViewController.showVirtualChatTeenRestrictAlertIfNeeded"); return;
+    return;
 }
 static void hook_acctTeenCompliance(id self, SEL _cmd) {
-    SSTeenTrail(@"BLOCK", @"SOAccountGlobalBusinessManager.showTeenagerCompliance"); return;
+    return;
 }
 static void hook_acctTeenGuardian(id self, SEL _cmd) {
-    SSTeenTrail(@"BLOCK", @"SOAccountGlobalBusinessManager.showTeenagerGuardian"); return;
+    return;
 }
 
 #pragma mark - 快捷功能条（整条隐藏：精确命中零递归，v1.33.3 回退版）
@@ -1748,7 +1731,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          NO);   // 日志默认关（干净版）；排查时 cfg 写 log=1
 
-        SSLog(@"=== SoulSlim v1.34.1 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.34.2 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
@@ -1827,7 +1810,5 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(acctMgr, @"showTeenagerGuardian",   (IMP)&hook_acctTeenGuardian,   NULL);
         Class youngCfg = SSClass(@"YoungConfigModel");
         SSHook(youngCfg, @"setIsPopTeenWindow:",                     (IMP)&hook_setIsPopTeenWindow, (IMP *)&orig_setIsPopTeenWindow);
-        // 常开「拦截轨迹」：防护已装载（绕开 log=0 门控，soulslim.log 直接可见）
-        SSTeenTrail(@"GUARD_ACTIVE", [NSString stringWithFormat:@"pid=%d", getpid()]);
     }
 }
