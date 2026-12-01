@@ -1390,8 +1390,11 @@ static void SSRelayoutTabBarWithButtons(id bar, NSArray<UIView *> *btns) {
     for (int i = 0; i < 3; i++) {
         UIView *v = SSRoleView(kMoveRoles[i], barV);
         if (!v) {
-            SSLogOnce([NSString stringWithFormat:@"unresolved-%s", kRoleName[kMoveRoles[i]]],
-                      @"relayout: 角色 %s 未识别 → 保持原位（不猜）", kRoleName[kMoveRoles[i]]);
+            // 注意：SSLogOnce 现在是宏，第一个参数里不能出现「顶层逗号」——
+            // 原来写成 SSLogOnce([NSString stringWithFormat:@"unresolved-%s", x], ...)
+            // 会被预处理器按逗号切成两个参数（方括号不参与括号配对）。先拼好再传。
+            NSString *uKey = [NSString stringWithFormat:@"unresolved-%s", kRoleName[kMoveRoles[i]]];
+            SSLogOnce(uKey, @"relayout: 角色 %s 未识别 → 保持原位（不猜）", kRoleName[kMoveRoles[i]]);
             continue;
         }
         SS_MOVE_BTN(v, W * kMoveFrac[i]);
