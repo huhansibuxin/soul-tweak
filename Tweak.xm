@@ -1,6 +1,16 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.42.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.43.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.43.0：掐掉「倒数 5 秒 → 缩小 → 真实销毁」的焚毁定时器 ──
+//    老板实测的关键行为：隐私图打开后倒数 5 秒，走完图会慢慢缩小然后真实销毁；
+//    5 秒内点叉关掉就没事，下次还能打开 ⇒ 这是标准的阅后即焚定时器。
+//    此前日志里完全没有销毁记录，是因为 hook 错了对象（旧的 SOPCSnapBurnRecallScheduler 零命中）。
+//    真正的主路径：
+//      -[SOSnapMsgBurnTimer scheduleBurnForMsgId:delay:burnBlock:]      ← burnBlock 才是销毁动作
+//      -[SOSnapBurnDelayCalculator calculateFinalDelayWithBaseDelay:msgId:scene:]  ← 5 秒从这来
+//      -[SOSnapMsgBurnTimer isBurningForMsgId:]                          ← UI 是否切成焚毁态
+//    本版三处同时掐：不排期（burnBlock 永不执行）、延迟恒一年、isBurning 恒 NO。
 //
 //  ── v1.42.0：缓存层去噪（v1.41.0 已实测生效）──
 //    真机日志（v1.41.0，39KB）：
@@ -2099,6 +2109,44 @@ static id hook_sd_load_ctx(id self, SEL _cmd, NSURL *url, NSUInteger options,
     return orig_sd_load_ctx(self, _cmd, url, options, context, progress, done);
 }
 
+// ---- ⑤ 焚毁定时器拦截（v1.43.0）----
+// 老板实测：隐私图打开后倒数 5 秒，走完图会「慢慢缩小然后真实销毁」；5 秒内点叉就没事。
+// 这是阅后即焚的定时器，真机日志此前完全没有对应记录，因为我 hook 错了对象：
+//   · 之前 hook 的是 SOPCSnapBurnRecallScheduler -scheduleWithMsgId:delay:reason:completion:（零命中）；
+//   · 真正的主路径是  -[SOSnapMsgBurnTimer scheduleBurnForMsgId:delay:burnBlock:]，
+//     delay 由  -[SOSnapBurnDelayCalculator calculateFinalDelayWithBaseDelay:msgId:scene:]  计算。
+// 做法（三处同时掐，任一处生效即可）：
+//   ① scheduleBurn 不排期 ⇒ burnBlock 永不执行（本地删除 / 状态写回 / 服务端回执全部不发生）；
+//   ② calculateFinalDelay 恒返回一年 ⇒ 万一有别的调用点拿这个延迟去排期，也等于永不触发；
+//   ③ isBurningForMsgId: 恒 NO ⇒ UI 永远认为「没在焚毁」，不会被切成销毁态。
+static void (*orig_burnSchedule)(id, SEL, id, double, id);
+static void hook_burnSchedule(id self, SEL _cmd, id msgId, double delay, id burnBlock) {
+    if (kVerboseLog) {
+        SSLogOnce([@"burn_block_" stringByAppendingString:[msgId description] ?: @"?"],
+                  @"[销毁] 拦截焚毁排期 msg=%@ delay=%.2fs", msgId, delay);
+    }
+    // 故意不转发：定时器不建，burnBlock 永远不会被调用
+}
+
+static BOOL (*orig_burnIsBurning)(id, SEL, id);
+static BOOL hook_burnIsBurning(id self, SEL _cmd, id msgId) { return NO; }
+
+static double (*orig_calcFinalDelay)(id, SEL, double, id, NSInteger);
+static double hook_calcFinalDelay(id self, SEL _cmd, double base, id msgId, NSInteger scene) {
+    double raw = orig_calcFinalDelay ? orig_calcFinalDelay(self, _cmd, base, msgId, scene) : base;
+    if (kVerboseLog) {
+        SSLogOnce([@"burn_delay_" stringByAppendingString:[msgId description] ?: @"?"],
+                  @"[销毁] 延迟计算 base=%.2fs 原始=%.2fs scene=%ld -> 1 年",
+                  base, raw, (long)scene);
+    }
+    return 86400.0 * 365.0;
+}
+
+static void (*orig_recallScheduleV2)(id, SEL, id, double, id, id);
+static void hook_recallScheduleV2(id self, SEL _cmd, id msgId, double delay, id reason, id completion) {
+    if (kVerboseLog) SSLogOnce(@"burn_recall", @"[销毁] 拦截 recall 排期 msg=%@ delay=%.2fs", msgId, delay);
+}
+
 #pragma mark - 装载
 
 static Class SSClass(NSString *name) {
@@ -2133,7 +2181,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          SS_LOG_DEFAULT);   // 诊断版默认开，正式版默认关；cfg 可覆盖
 
-        SSLog(@"=== SoulSlim v1.42.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.43.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
@@ -2232,6 +2280,15 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(SSClass(@"UITextField"), @"setSecureTextEntry:", (IMP)&hook_tf_setSecure, (IMP *)&orig_tf_setSecure);
         SSHook(SSClass(@"UITextField"), @"becomeFirstResponder", (IMP)&hook_tf_becomeFirst, (IMP *)&orig_tf_becomeFirst);
         SSHook(SSClass(@"UITextField"), @"setText:",             (IMP)&hook_tf_setText,     (IMP *)&orig_tf_setText);
+
+        // ⑤ 焚毁定时器：不排期、不算延迟、不认为在焚毁 ⇒ 5 秒到点也不销毁
+        Class burnTimer = SSClass(@"SOSnapMsgBurnTimer");
+        SSHook(burnTimer, @"scheduleBurnForMsgId:delay:burnBlock:", (IMP)&hook_burnSchedule,  (IMP *)&orig_burnSchedule);
+        SSHook(burnTimer, @"isBurningForMsgId:",                   (IMP)&hook_burnIsBurning, (IMP *)&orig_burnIsBurning);
+        Class burnCalc = SSClass(@"SOSnapBurnDelayCalculator");
+        SSHook(burnCalc, @"calculateFinalDelayWithBaseDelay:msgId:scene:", (IMP)&hook_calcFinalDelay, (IMP *)&orig_calcFinalDelay);
+        SSHook(SSClass(@"SOPCSnapBurnRecallScheduler"),
+               @"scheduleWithMsgId:delay:reason:completion:", (IMP)&hook_recallScheduleV2, (IMP *)&orig_recallScheduleV2);
 
         // ④ 图片本地缓存：SDWebImage 下载成功即落盘，加载失败从本地兜底（应对服务端阅后销毁）
         Class sdMgr = SSClass(@"SDWebImageManager");
