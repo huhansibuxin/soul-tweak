@@ -1,6 +1,16 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.48.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.49.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.49.0：缓存只认「好友私聊图」，广场/社区的图不再落盘（老板点名）──
+//    之前判据是「文件名带 13 位毫秒时间戳就存」，结果广场里滑到的图也全被存下来了。
+//    区分依据（从 App 二进制里挖出来的，不是猜）：**私聊图片走专用域名 china-chat-img.soulapp.cn**
+//    —— 这个域名在二进制里紧挨着埋点串 `image_load_event_pricate_chat...`（私聊图片加载事件），
+//    而广场/社区/头像/运营位全部走 china-img.soulapp.cn 或 img.soulapp.cn。
+//    现在的闸门：① 域名白名单 chat-img ⇒ 存；② URL 时间戳能对上最近登记过的闪照 msgId（±3s）⇒ 存
+//    （防哪天换 CDN 域名漏掉真闪照，广场图时间戳跟闪照 msgId 无关，不会被这条带进来）；
+//    其余一律不存。顺带清理：GC 会删掉所有「不是 <13位时间戳>.<ext>」的历史文件（v1.45~v1.48 的 md5 命名），
+//    上限 400 → 250 张。
 //
 //  ── v1.48.0：按真机日志收尾（查看器取图改精确 / 日志轮转 / 降噪）──
 //    ① 查看器取图 **不再靠时间戳近似猜**：点开时直接读 cell 上 imageView 的 sd_imageURL，
@@ -670,7 +680,7 @@ static BOOL kBlockHomeSwipe = YES;   // 禁用单聊页「右滑进入对方空�
 #define SS_LOG_ON (SS_LOG_DEFAULT != 0)
 
 // 版本号（v1.48.0 起集中在这里）：只用于启动 banner 与日志轮转判断
-#define SS_VER "1.48.0"
+#define SS_VER "1.49.0"
 
 #if SS_LOG_ON
 static BOOL kVerboseLog = SS_LOG_DEFAULT;   // 编译期默认；运行期 cfg log=1/0 可覆盖
@@ -2220,29 +2230,63 @@ static long long ss_ts_from_url(NSURL *url) {
     return s.longLongValue;
 }
 
-// 值不值得落盘（v1.46.0）——真机日志实测：一次会话 506 次落盘，有用的只有 23 张。
-//   头像 119（/heads/）、随机头像 24（/randomAvatar/）、App 内置图标 46（/app-source-prod/）、
-//   3~20KB 静态小图 262（/admin/ 下的 UI 素材）⇒ 全是白占磁盘 + 白吃 IO。
-// 判据优先级：
-//   ① 黑名单路径直接放弃（头像/随机头像/内置图标动画，永远不需要）；
-//   ② 文件名带 13 位毫秒时间戳 = 聊天图/闪照图（也是 msgId 索引的依据）⇒ 一定要存；
-//   ③ 其余大图（≥400×400）才存：隐私图按全屏渲染，位图必然大；表情/图标都是小图。
+// ── 哪些图才值得落盘（v1.49.0 重写，老板点名：广场/社区里滑的图也在存，白占磁盘）──
+// 我们的查看器只服务「好友私聊的闪照」，广场图存下来毫无用处。
+// 区分依据（App 二进制实测，不是猜）：**私聊图片走专用 CDN 域名 china-chat-img.soulapp.cn**
+// —— 这个域名在二进制里就紧挨着埋点串 `image_load_event_pricate_chat...`（私聊图片加载事件），
+// 而广场/社区/头像/运营位全部走 china-img.soulapp.cn 或 img.soulapp.cn。
+// 所以两道闸门：
+//   ① 域名白名单：只认 chat-img（好友私聊）；
+//   ② msgId 兜底：URL 时间戳能对上「最近出现过的闪照 msgId」（±3s）也放行 ——
+//      万一哪天 Chat 换 CDN 域名，真闪照不会被漏掉；广场图的时间戳跟闪照 msgId 毫无关系，
+//      照样被挡在外面，不会因为这条兜底漏进来。
+static NSMutableDictionary<NSString *, NSNumber *> *gSSTsSet = nil;
+
+// 闪照 cell 配置时登记它的 msgId/100000（= 图片 URL 里的时间戳）
+static void ss_note_snap_msgid(NSString *msgId) {
+    if (msgId.length < 14) return;
+    long long ts = msgId.longLongValue / 100000LL;
+    if (ts <= 0) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gSSTsSet = [NSMutableDictionary dictionary]; });
+    @synchronized (gSSTsSet) {
+        if (gSSTsSet.count > 300) [gSSTsSet removeAllObjects];   // 简单封顶，够用
+        gSSTsSet[[NSString stringWithFormat:@"%lld", ts]] = @1;
+    }
+}
+
+static BOOL ss_ts_near_snap(long long ts) {
+    if (!gSSTsSet || ts <= 0) return NO;
+    @synchronized (gSSTsSet) {
+        for (NSString *k in gSSTsSet) {
+            long long v = k.longLongValue;
+            long long d = (v > ts) ? (v - ts) : (ts - v);
+            if (d <= 3000) return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL ss_is_chat_host(NSURL *u) {
+    NSString *h = u.host.lowercaseString;
+    return h.length > 0 && [h containsString:@"chat-img"];
+}
+
+// 值不值得落盘（v1.46.0 加过滤，v1.49.0 改成「只认私聊图」）
 static BOOL ss_should_cache(NSURL *url, UIImage *img) {
     if (!ss_is_net_url(url)) return NO;
     NSString *s = url.absoluteString;
     if (s.length == 0) return NO;
     if ([s containsString:@"/heads/"] ||
         [s containsString:@"/randomAvatar/"] ||
-        [s containsString:@"/app-source-prod/"]) return NO;
-    if (ss_ts_from_url(url) > 0) return YES;
-    // v1.48.0：/admin/ 是运营位/UI 素材（实测一次会话白存 3 张 230~256KB 的活动图），
-    // 不是聊天内容，即使尺寸够大也不存。聊天图走 china-chat-img…/image/ 路径且都带时间戳。
-    if ([s containsString:@"/admin/"]) return NO;
-    if (img) {
-        CGSize sz = img.size;
-        if (sz.width >= 400.0 && sz.height >= 400.0) return YES;
-    }
-    return NO;
+        [s containsString:@"/app-source-prod/"] ||
+        [s containsString:@"/admin/"]) return NO;
+    long long ts = ss_ts_from_url(url);
+    if (ts <= 0) return NO;                 // 没有 13 位时间戳 ⇒ 建不了 msgId 索引，存了也用不上
+    if (ss_is_chat_host(url)) return YES;   // ① 好友私聊/闪照：存
+    if (ss_ts_near_snap(ts)) return YES;    // ② CDN 换域名时的兜底
+    (void)img;
+    return NO;                              // 其余（广场/社区/推荐流）一律不存
 }
 
 // 这个时间戳对应的本地图片（扩展名不定，扫前缀）
@@ -2306,10 +2350,22 @@ static void ss_img_migrate_legacy(void) {
     if (moved && kVerboseLog) SSLog(@"[图缓存] 迁移老缓存 %lu 张 -> Library/SoulSlim", (unsigned long)moved);
 }
 
-// 轻量清理（v1.47.0）：每 60 次写检查一次，文件数超过 400 就删最旧的。
-// 现在一张图只有一个文件（不再有 idx_ 硬链接），400 张 ≈ 老板几个月的闪照量。
-#define SS_IMG_CACHE_MAX 400
+// 轻量清理（v1.47.0 建立，v1.49.0 收紧）：每 60 次写检查一次，文件数超过上限就删最旧的。
+// v1.49.0 起只缓存私聊闪照，写入量本来就小，250 张 ≈ 几百兆内，超过再淘汰最旧的。
+// 另外顺手清掉「不是 <13 位时间戳>.<ext> 命名」的文件：v1.45~v1.48 用 md5 命名存过一批，
+// 现在只按时间戳取图，那些 md5 文件永远不会再被读到，纯垃圾（实测残留 3 个共 723KB）。
+#define SS_IMG_CACHE_MAX 250
 static NSInteger gSSCacheWrites = 0;
+
+static BOOL ss_is_ts_filename(NSString *f) {
+    if (f.length < 15) return NO;                       // 13 位数字 + '.' + 至少 1 位扩展名
+    if ([f characterAtIndex:13] != '.') return NO;
+    for (NSUInteger i = 0; i < 13; i++) {
+        unichar c = [f characterAtIndex:i];
+        if (c < '0' || c > '9') return NO;
+    }
+    return YES;
+}
 
 static void ss_img_gc_now(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -2318,6 +2374,10 @@ static void ss_img_gc_now(void) {
     NSMutableArray *infos = [NSMutableArray arrayWithCapacity:files.count];
     for (NSString *f in files) {
         NSString *p = [dir stringByAppendingPathComponent:f];
+        if (!ss_is_ts_filename(f)) {           // md5.img / 其它历史命名 ⇒ 取图路径已不再引用
+            [fm removeItemAtPath:p error:NULL];
+            continue;
+        }
         NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:p];
         NSData *head = fh ? [fh readDataOfLength:12] : nil;
         [fh closeFile];
@@ -2525,7 +2585,12 @@ static NSString *ss_cell_msgid(id cell) {
 static void (*orig_snapcell_update)(id, SEL, id);
 static void hook_snapcell_update(id self, SEL _cmd, id model) {
     if (orig_snapcell_update) orig_snapcell_update(self, _cmd, model);
-    if (model) objc_setAssociatedObject(self, kSSSnapModelKey, model, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (model) {
+        objc_setAssociatedObject(self, kSSSnapModelKey, model, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // v1.49.0：登记这个闪照的 msgId，落盘闸门用它做「是不是真闪照」的兜底判据
+        NSString *mid = ss_cell_msgid(self);
+        if (mid) ss_note_snap_msgid(mid);
+    }
 }
 
 // ── 精确取图（v1.48.0）──
