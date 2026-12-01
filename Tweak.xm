@@ -1,6 +1,6 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.49.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.49.1 (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
 //  ── v1.49.1：缓存清理加总字节上限（150MB / 200 张，最旧先删）──
 //    实测私聊图平均 1MB/张，只按张数封顶会到 250MB，改为双上限。
