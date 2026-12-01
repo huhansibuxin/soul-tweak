@@ -1,6 +1,10 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.49.2 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.49.3 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.49.3：只动日志（无功能变化，纯净版行为与 v1.49.2 完全一致）──
+//    ① `topFunc: found height con` 每开一个会话打一条（一次 20 个会话占日志 15%）⇒ 去重到 6 条；
+//    ② 底栏探针首次布局必然误报「被它挡住」（按钮还没上屏）、下一轮就正常 ⇒ 只对异常去重，正常一次性打印。
 //
 //  ── v1.49.2：按真机日志补三处 ──
 //    ① 带后缀的图片变体（...-<ts>_m50c70.png / _w430h2 / _4x3zd6 …）原来解析不出时间戳 ⇒ 永远不落盘，
@@ -690,7 +694,7 @@ static BOOL kBlockHomeSwipe = YES;   // 禁用单聊页「右滑进入对方空�
 #define SS_LOG_ON (SS_LOG_DEFAULT != 0)
 
 // 版本号（v1.48.0 起集中在这里）：只用于启动 banner 与日志轮转判断
-#define SS_VER "1.49.2"
+#define SS_VER "1.49.3"
 
 #if SS_LOG_ON
 static BOOL kVerboseLog = SS_LOG_DEFAULT;   // 编译期默认；运行期 cfg log=1/0 可覆盖
@@ -1506,8 +1510,12 @@ static void SSLogBarState(UIView *barV) {
         CGPoint c = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
         UIView *hit = [barV hitTest:c withEvent:nil];
         BOOL ok = (hit == mine || [hit isDescendantOfView:mine]);
-        SSLog(@"BAR hit(自己中心 %.0f,%.0f) -> %@", c.x, c.y,
-              ok ? @"自己按钮(正常)" : [NSString stringWithFormat:@"%@ ⇒ 被它挡住/按钮不在此处！", SSHitChain(hit)]);
+        // v1.49.3：首次布局那一刻按钮还没挂到 bar 上，这里必然报「被它挡住」，
+        // 紧接着第二轮布局就正常（真机日志里同一次启动先报 nil/SOTabBar、下一行就「自己按钮(正常)」）。
+        // 误报会误导排障，改成去重（最多 6 条），真有拦截时照样看得到。
+        if (ok) SSLog(@"BAR hit(自己中心 %.0f,%.0f) -> 自己按钮(正常)", c.x, c.y);
+        else SSLogOnce(@"bar_hit_mine_bad", @"BAR hit(自己中心 %.0f,%.0f) -> %@ ⇒ 被它挡住/按钮不在此处！",
+                       c.x, c.y, SSHitChain(hit));
     }
     UIView *chat = SSRoleView(SSBtnRoleChat, barV);
     if (chat && chat.frame.size.width > 1.0) {
@@ -1951,7 +1959,9 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
                 if (c.firstAttribute == NSLayoutAttributeHeight ||
                     c.secondAttribute == NSLayoutAttributeHeight) {
                     sTopFuncHC = c;
-                    SSLog(@"topFunc: found height con: %@", c.description);
+                    // v1.49.3：每开一个会话就新建一个 SAKeyboardTopFuncListView，这行原来每条都打，
+                    // 一次 20 个会话就 20 行（占日志 15%）。约束形态固定是 height==44，去重到 6 条足够。
+                    SSLogOnce(@"topFunc_found", @"topFunc: found height con: %@", c.description);
                     break;
                 }
             }
