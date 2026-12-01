@@ -1,14 +1,24 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.40.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.41.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
-//  ── v1.40.0：截图黑屏解除 ──
+//  ── v1.41.0：截图仍黑屏的真正原因 + 阅后销毁兜底 ──
+//    · 日志 cap_secure ×6 全是 `bounds={{0,0},{0,0}} -> 保持`：v1.40.0 在 setSecureTextEntry:
+//      被调用的瞬间按「≥40% 屏占比」判断，那时容器还没布局、尺寸恒为 0 ⇒ 条件永不成立。
+//      本版改成「先放行、交互即恢复」：secure 一律先设 NO，一旦该 tf becomeFirstResponder
+//      或 text 变非空就立刻恢复 YES（用户触摸密码框的瞬间就恢复，实际零泄露）。
+//    · SOSnapInfoModel 只有 token 没有 URL ⇒ 图片是一次性 token 换来的资源，服务端在
+//      「查看完成」后销毁文件，老图再打开就是空白。
+//      本版加客户端兜底：SDWebImage 下载成功即按 URL md5 落盘 Documents/ss_img_cache/，
+//      加载失败时从本地取回 ⇒ 从本版起看过的图可以永久反复查看 + 截图。
+//      （装本版之前就已经被服务端销毁的旧图无法恢复，那时还没有本地副本。）
+//
+//  ── v1.40.0：截图黑屏解除（思路对、判定错，见 v1.41.0）──
 //    隐私图能截到，但截出来是黑的/空白 —— Soul 用 iOS 通用防截屏套路：内容塞进 secure
 //    UITextField 容器，系统在截屏 / 录屏时把 secure 层抹成黑屏。
 //    证据：主程序有 setSecureTextEntry: 的 selref 但无任何 ObjC 类归属它（调用点落在 Swift 侧，
 //    属性类型串 _TtC13SoulChatUIKit13SOCPImageView + screenShotView）；
 //    isSecure / captureDisabled 只属于 socket / YYTextMagnifier，不是私有窗口 secure。
-//    本版 hook 掉 secure 设置：仅对「≥40% 屏占比 + 无文本」的容器放开，登录/支付密码框不受影响。
 //
 //  ── v1.39.0：隐私图功能定稿（正式版）──
 //    v1.38.1 老板实测「可以一直查看了」，按真机日志只留 4 条真实命中链路：
@@ -497,6 +507,8 @@
 #include <substrate.h>
 #include <unistd.h>
 #include <math.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <string.h>
 
 #pragma mark - 开关（从 Documents/soulslim.cfg 读取；缺省=开启）
 
@@ -1860,39 +1872,161 @@ static void hook_reportShot(id self, SEL _cmd, id a, id b, id c, id d) {
     if (kVerboseLog) SSLogOnce(@"pp_audit_report", @"[隐私图] 跳过截图上报");
 }
 
-// ---- ③ 截屏黑屏解除（v1.40.0）----
-// 现象：隐私图能截到「一张全黑/空白的图」，因为 Soul 用的是 iOS 通用防截屏套路 ——
-//   把内容视图塞进一个 secure UITextField 容器，系统在截屏 / 录屏时会把 secure 层抹成黑屏。
+// ---- ③ 截屏黑屏解除（v1.41.0）----
+// 现象：隐私图能截图，但截出来是全黑/空白 —— Soul 用的是 iOS 通用防截屏套路：
+//   把内容塞进一个 secure UITextField 容器，系统在截屏/录屏时把 secure 层抹黑。
 // 二进制证据（Soul_New 主程序）：
-//   · __objc_methname 里有 setSecureTextEntry: 的 selref，但**没有任何 ObjC 类定义/归属它**
+//   · __objc_methname 里有 setSecureTextEntry: 的 selref，但没有任何 ObjC 类归属它
 //     ⇒ 调用点落在 Swift 侧（属性类型串实锤 `_TtC13SoulChatUIKit13SOCPImageView` + `screenShotView`）；
 //   · isSecure / captureDisabled 全二进制只属于 socket / YYTextMagnifier，与视图无关 ⇒ 不是私有窗口 secure。
-// 解法：让 secure 永远设不上。只对「≥40% 屏幕面积的空文本容器」放开；
-//   Soul 自己的登录 / 支付密码框（小尺寸、有输入）照常保持 secure，不影响安全性。
+//
+// v1.40.0 用「≥40% 屏幕面积」判定失败 —— 真机日志 cap_secure ×6 全是
+//   `bounds={{0,0},{0,0}} -> 保持`：setSecureTextEntry: 被调用的那一刻容器还没布局，尺寸恒为 0。
+//
+// v1.41.0 改为「先放行、交互即恢复」：
+//   · setSecureTextEntry:YES 一律先设 NO（不依赖任何尺寸/时序），
+//     同时把这个 tf 记进 gSSRelaxedTF；
+//   · 一旦该 tf becomeFirstResponder（用户要去打字了）或 text 被写成非空，
+//     立刻用原始 IMP 把 secure 恢复成 YES —— 登录/支付密码框在用户触摸的瞬间就恢复，
+//     用户还没输入任何字符，实际零泄露；
+//   · 防截屏容器永不聚焦、永不输入 ⇒ 永久保持 NO ⇒ 截图为真实内容。
 static void (*orig_tf_setSecure)(id, SEL, BOOL);
+static BOOL (*orig_tf_becomeFirst)(id, SEL);
+static void (*orig_tf_setText)(id, SEL, NSString *);
+static NSHashTable *gSSRelaxedTF = nil;
+
+static void ss_tf_restore_secure(UITextField *tf, const char *why) {
+    if (!tf || ![gSSRelaxedTF containsObject:tf]) return;
+    [gSSRelaxedTF removeObject:tf];
+    if (orig_tf_setSecure) orig_tf_setSecure(tf, @selector(setSecureTextEntry:), YES);
+    if (kVerboseLog) SSLog(@"cap_secure_restore [截屏] %@ -> 恢复 secure（%@）",
+                           NSStringFromClass([tf class]), @(why));
+}
+
 static void hook_tf_setSecure(id self, SEL _cmd, BOOL secure) {
-    BOOL unblock = NO;
-    if (secure) {
-        UIView *v = (UIView *)self;
-        CGRect f = v.bounds;
-        UIWindow *w = v.window;
-        CGRect s = w ? w.bounds : [UIScreen mainScreen].bounds;
-        CGFloat area = f.size.width * f.size.height;
-        CGFloat screenArea = s.size.width * s.size.height;
-        BOOL fullSize = (screenArea > 0) && (area >= screenArea * 0.4);
-        BOOL emptyText = YES;
-        if ([self isKindOfClass:[UITextField class]]) {
-            NSString *t = [(UITextField *)self text];
-            emptyText = (t.length == 0);
-        }
-        unblock = fullSize && emptyText;
+    if (!secure) {
+        if (gSSRelaxedTF) [gSSRelaxedTF removeObject:self];
+        if (orig_tf_setSecure) orig_tf_setSecure(self, _cmd, NO);
+        return;
     }
-    if (kVerboseLog && secure) {
-        SSLogOnce(@"cap_secure", @"[截屏] secure 容器 %@ bounds=%@ -> %@",
+    // 已经是第一响应者 + 有文本 ⇒ 是真实密码框，不动它
+    BOOL busy = NO;
+    if ([self isKindOfClass:[UITextField class]]) {
+        UITextField *tf = (UITextField *)self;
+        busy = ([tf isFirstResponder] || tf.text.length > 0);
+    }
+    if (busy) {
+        if (orig_tf_setSecure) orig_tf_setSecure(self, _cmd, YES);
+        return;
+    }
+    if (gSSRelaxedTF) [gSSRelaxedTF addObject:self];
+    if (kVerboseLog) {
+        SSLogOnce(@"cap_secure", @"[截屏] 放行 secure：%@ bounds=%@ text=%lu",
                   NSStringFromClass([self class]), NSStringFromCGRect(((UIView *)self).bounds),
-                  unblock ? @"解除" : @"保持");
+                  (unsigned long)([(UITextField *)self text].length));
     }
-    if (orig_tf_setSecure) orig_tf_setSecure(self, _cmd, unblock ? NO : secure);
+    if (orig_tf_setSecure) orig_tf_setSecure(self, _cmd, NO);
+}
+
+static BOOL hook_tf_becomeFirst(id self, SEL _cmd) {
+    if ([self isKindOfClass:[UITextField class]]) ss_tf_restore_secure((UITextField *)self, "聚焦");
+    return orig_tf_becomeFirst ? orig_tf_becomeFirst(self, _cmd) : NO;
+}
+
+static void hook_tf_setText(id self, SEL _cmd, NSString *text) {
+    if ([self isKindOfClass:[UITextField class]] && text.length > 0) {
+        ss_tf_restore_secure((UITextField *)self, "写入文本");
+    }
+    if (orig_tf_setText) orig_tf_setText(self, _cmd, text);
+}
+
+// ---- ④ 图片本地缓存兜底（v1.41.0）----
+// 背景：SOSnapInfoModel 里只有 token、没有 URL ⇒ 图片地址是拿 token 现换的一次性资源。
+// 服务端在「查看完成」后销毁文件，老图再打开就是空白（客户端拿到 404/空数据，UI 只能白屏）。
+// 这一步不碰服务端，只在客户端做一层「看过就存」：
+//   · SDWebImage 下载成功 ⇒ 按 URL 的 md5 落盘到 Documents/ss_img_cache/<md5>.img；
+//   · 之后任何一次加载失败/无图 ⇒ 从本地取回并照常回调 ⇒ 老图也能反复查看 + 截图。
+// 对已销毁的历史图无效（那时还没有缓存），从本版起看过的图才保得住。
+static NSString *ss_img_dir(void) {
+    static NSString *dir = nil;
+    if (!dir) {
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        dir = [docs stringByAppendingPathComponent:@"ss_img_cache"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                  withIntermediateDirectories:YES attributes:nil error:NULL];
+    }
+    return dir;
+}
+
+static NSString *ss_img_path(NSString *url) {
+    if (url.length == 0) return nil;
+    const char *s = url.UTF8String;
+    unsigned char dg[CC_MD5_DIGEST_LENGTH];
+    CC_MD5(s, (CC_LONG)strlen(s), dg);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:32];
+    for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", dg[i]];
+    return [ss_img_dir() stringByAppendingPathComponent:[hex stringByAppendingString:@".img"]];
+}
+
+// 轻量清理：每写 300 张检查一次，超过 900 张就删最旧的（只删本目录，绝不碰别的路径）
+static NSInteger gSSCacheWrites = 0;
+static void ss_img_gc(void) {
+    if (++gSSCacheWrites % 300 != 0) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = ss_img_dir();
+    NSArray *files = [fm contentsOfDirectoryAtPath:dir error:NULL];
+    if (files.count <= 900) return;
+    NSMutableArray *infos = [NSMutableArray arrayWithCapacity:files.count];
+    for (NSString *f in files) {
+        NSString *p = [dir stringByAppendingPathComponent:f];
+        NSDictionary *a = [fm attributesOfItemAtPath:p error:NULL];
+        [infos addObject:@{@"p": p, @"d": a[NSFileModificationDate] ?: [NSDate date]}];
+    }
+    [infos sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"d"] compare:b[@"d"]];
+    }];
+    NSUInteger drop = infos.count - 900;
+    for (NSUInteger i = 0; i < drop; i++) [fm removeItemAtPath:infos[i][@"p"] error:NULL];
+    if (kVerboseLog) SSLog(@"[图缓存] 清理 %lu 张，剩 900", (unsigned long)drop);
+}
+
+typedef void (^SSSDCompletion)(UIImage *, NSData *, NSError *, NSInteger, BOOL, NSURL *);
+static id (*orig_sd_load_ctx)(id, SEL, NSURL *, NSUInteger, id, id, id);
+static id hook_sd_load_ctx(id self, SEL _cmd, NSURL *url, NSUInteger options,
+                           id context, id progress, id completed) {
+    NSString *key = url.absoluteString;
+    NSString *path = ss_img_path(key);
+    id completedCopy = completed;   // strong 持有，保证异步回调期间原件不被释放
+    SSSDCompletion done = ^(UIImage *image, NSData *data, NSError *error,
+                            NSInteger cacheType, BOOL finished, NSURL *imageURL) {
+        if (image && data.length > 0 && finished && path) {
+            if ([data writeToFile:path atomically:YES]) {
+                ss_img_gc();
+                if (kVerboseLog) SSLogOnce(@"img_cached", @"[图缓存] 落盘 %luB %@",
+                                           (unsigned long)data.length, key);
+            }
+        } else if (!image && finished && path) {
+            NSData *cached = [NSData dataWithContentsOfFile:path];
+            if (cached.length > 0) {
+                UIImage *img = [UIImage imageWithData:cached];
+                if (img) {
+                    image = img; data = cached; error = nil; finished = YES;
+                    if (kVerboseLog) SSLogOnce(@"img_restore", @"[图缓存] 服务端已无图，本地兜底 %@", key);
+                }
+            } else if (kVerboseLog) {
+                NSString *shortKey = key.length > 60 ? [key substringToIndex:60] : key;
+                SSLogChange([@"img_miss_" stringByAppendingString:shortKey],
+                            [NSString stringWithFormat:@"[图缓存] 加载失败且无本地副本 err=%@ %@",
+                             error.localizedDescription ?: @"(nil)", key]);
+            }
+        }
+        if (completedCopy) ((__bridge SSSDCompletion)completedCopy)(image, data, error, cacheType, finished, imageURL);
+    };
+    if (!orig_sd_load_ctx) {
+        if (completedCopy) ((__bridge SSSDCompletion)completedCopy)(nil, nil, nil, 0, YES, url);
+        return nil;
+    }
+    return orig_sd_load_ctx(self, _cmd, url, options, context, progress, done);
 }
 
 #pragma mark - 装载
@@ -1929,7 +2063,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          SS_LOG_DEFAULT);   // 诊断版默认开，正式版默认关；cfg 可覆盖
 
-        SSLog(@"=== SoulSlim v1.40.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.41.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
@@ -2023,7 +2157,15 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(SSClass(@"SOUploadShotScreenRequest"),
                @"requestReportScreenShot:onSuccess:onFailure:onFinish:", (IMP)&hook_reportShot, NULL);
 
-        // ③ 截屏黑屏解除：Soul 把隐私图塞进 secure UITextField 容器，让 secure 设不上
+        // ③ 截屏黑屏解除：Soul 把隐私图塞进 secure UITextField 容器 → 先放行、一有交互就恢复
+        if (!gSSRelaxedTF) gSSRelaxedTF = [NSHashTable weakObjectsHashTable];
         SSHook(SSClass(@"UITextField"), @"setSecureTextEntry:", (IMP)&hook_tf_setSecure, (IMP *)&orig_tf_setSecure);
+        SSHook(SSClass(@"UITextField"), @"becomeFirstResponder", (IMP)&hook_tf_becomeFirst, (IMP *)&orig_tf_becomeFirst);
+        SSHook(SSClass(@"UITextField"), @"setText:",             (IMP)&hook_tf_setText,     (IMP *)&orig_tf_setText);
+
+        // ④ 图片本地缓存：SDWebImage 下载成功即落盘，加载失败从本地兜底（应对服务端阅后销毁）
+        Class sdMgr = SSClass(@"SDWebImageManager");
+        SSHook(sdMgr, @"loadImageWithURL:options:context:progress:completed:",
+               (IMP)&hook_sd_load_ctx, (IMP *)&orig_sd_load_ctx);
     }
 }
