@@ -1,11 +1,16 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.38.1 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.39.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.39.0：隐私图功能定稿（正式版）──
+//    v1.38.1 老板实测「可以一直查看了」，按真机日志只留 4 条真实命中链路：
+//    snapchatState -> 3（唯一判据）、privacyProtect -> NO、privacy_protect_finish_view 不转发、
+//    setupScreenshotAuditManager 不安装（+ 截图上报兜底）。零命中的 8 个 hook 全部删除。
 //
 //  ── v1.38.1：修 v1.38.0「隐私图点了没反应」 ──
 //    真机日志（v1.38.0 log 版，27KB）实锤：点图时 `snapchatState` 原值 = 3，另有 4 / 0；
 //    v1.38.0 把它钉死成 0 ⇒ 点击判定拿到非法状态 ⇒ 图片「点不动」（自己发/对方发都中招）。
-//    privacyRemainCount / limitViewTimes 全程零命中 ⇒ 不是点击判据（hook 保留但无害）。
+//    privacyRemainCount / limitViewTimes 全程零命中 ⇒ 不是点击判据（v1.39.0 已删除）。
 //    本版：snapchatState 恒返回 3（可查看态），看过一次被写成 4 也还原成 3 ⇒ 可反复点开。
 //
 //  ── v1.38.0：隐私图「上传」与「只能看一次」分层解耦 ──
@@ -1782,76 +1787,45 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
     }
 }
 
-#pragma mark - 隐私图片解除（v1.38.0：拆开「上传状态」与「已查看状态」两层）
+#pragma mark - 隐私图片解除（v1.39.0 正式版：只留真机实测命中的链路）
 
 // 需求（老板）：对方发来的「隐私保护图片 / 阅后即焚（闪照）/ 仅可查看一次」图片
-// 改成普通图片 —— 可反复查看、可保存下载、可截图；同时绝不影响自己发图的发送侧。
+// 改成普通图片 —— 可反复查看、可保存下载、可截图；同时绝不影响自己发图（发送 / 上传）。
 //
-// ── 实测数据（v1.36.0 log 版真机日志 pid=45242，唯一可信依据）──
-// 命中：
-//   · SOSnapInfoModel.privacyProtect -> NO                      （多次）
-//   · SOPrivateChatViewController.setupScreenshotAuditManager    （进入私聊即触发）
-//   · SOSnapInfoModel.snapchatState = 0 / 3                      （仅观察，无功能）
-//   · _handleIMPushMsg_snapchat_state_change:                    （被我们拦掉，见下）
-// 零命中（本版全部删除、恢复原生）：
-//   banScreenshotAndSave / burnState / shouldBeBurnedForScene: / remainingTimeForScene: /
-//   setBurnState: / snapBurnState / setSnapBurnState: / SOSnapMsgBurnTimer /
-//   SOSnapBurnDelayCalculator / SOPCSnapBurnRecallScheduler / privacy_protect_finish_view /
-//   p_applySnapBurnUpdateForRecallMessageOnMainThread: / p_scheduleSnapBurnRecallIfNeeded /
-//   requestReportScreenShot
+// ── 真机日志最终实测（v1.38.1 log 版，12.8KB，老板实点 5 张图）──
+// 命中并保留：
+//   · SOSnapInfoModel.snapchatState   原值 3 -> 3（首次）、4 -> 3（看过之后）  ×10  ← 唯一判据
+//   · SOSnapInfoModel.privacyProtect  -> NO                                  ×6
+//   · _handleIMPushMsg_privacy_protect_finish_view:msgId:  不转发（不销毁）    ×6
+//   · setupScreenshotAuditManager     不安装（截图不审计）                    ×6
+// 零命中，本版连同声明与注册一并删除：
+//   banScreenshotAndSave / privacyRemainCount / limitViewTimes / burnState /
+//   shouldBeBurnedForScene: / remainingTimeForScene: / SOGCMsgLayoutModel.snapBurnState /
+//   p_scheduleSnapBurnRecallIfNeededWithMsgId:delaySeconds:reason:
+//   —— 这几条在当前 App 版本的图片链路上根本不会被调用，留着只是多余的 hook 点。
 //
-// ── v1.38.0 关键修复：「上传正常了，但又只能查看一次」根因 ──
-// v1.36.0 能做到反复查看，靠的是把 _handleIMPushMsg_snapchat_state_change: 整条 no-op ——
-// 代价是这条方法内部的 setMsgStatus: 也被吃掉，于是自己发图永远停在「上传中」。
-// v1.37.0 为了修上传把它恢复原生，于是「已查看」状态又被正常写回，查看次数限制复活。
-// 结论：两者是同一条方法的副作用，不能靠整条拦/整条放，必须分层：
-//   · 状态推送链路  → 恢复原生（上传/送达显示正常）
-//   · 读层判据      → 钉死（UI 永远认为「未查看 / 还能看」）
-// 静态扫描实锤（an.py + find_refs.py，Soul_New 二进制）：
-//   -[SOSnapInfoModel privacyRemainCount] / limitViewTimes 全二进制仅 3 处引用（查看权限判定点）；
-//   -[SOSnapInfoModel snapchatState] 是 UI 读的唯一状态入口（v1.36.0 日志实测被反复读取）。
+// ── snapchatState 是唯一判据（两次实机踩坑换来的）──
+//   · v1.38.0 恒返回 0 ⇒ 点击判定拿到非法状态 ⇒ 图片「点了没效果、点不动」（自己发 / 对方发都中招）。
+//   · v1.38.1 恒返回 3 ⇒ 首次原值本就是 3，看过一次被写成 4 也还原成 3 ⇒ 可反复点开（老板实测通过）。
+//   语义：3 = 可查看态、4 = 已查看态、0 = 初始 / 无效态。
 //
-// ── v1.37.0 关键修复：「自己发图一直显示上传中」根因 ──
-// 反汇编实锤 -[SOPrivateChatIMManager _handleIMPushMsg_snapchat_state_change:] 内部会调
-// setMsgStatus:（消息状态写回）与一大堆 extMap 字段写回。v1.36.0 把整条方法 no-op 掉，
-// 导致自己发的图片上传完成后、服务端推来的状态变更永远收不到，消息状态卡在「发送中」
-// 于是 UI 一直转「上传中」（图其实已发出，对方能收到，所以还能点开看）。
-// 本版放开该方法（恢复原生），上传状态立即正常。
+// ── 为什么不拦 _handleIMPushMsg_snapchat_state_change:（v1.36.0 的教训）──
+// 该方法内部会调 setMsgStatus: 写回消息状态；整条 no-op 会让「自己发图」永远停在「上传中」。
+// 正确做法：让它原生执行（上传 / 送达显示正常），只在读取端把状态改回可查看。
 //
-// ── 本版策略（只有两层，绝不碰发送 / 上传 / 状态推送）──
-//  ① 读层改写（UI 判据一律改成「未焚毁 / 不隐私 / 还能看」）：
-//       SOSnapInfoModel:     privacyProtect -> NO、banScreenshotAndSave -> NO、
-//                            snapchatState -> 3（可查看态）、privacyRemainCount -> 999、limitViewTimes -> 999
-//       SOSnapMsgStateModel: burnState -> 0、shouldBeBurnedForScene: -> NO、
-//                            remainingTimeForScene: -> 999999
-//       SOGCMsgLayoutModel:  snapBurnState -> 0
-//     即使服务端推送把 ivar 写成「已焚毁」，UI 读到的仍是未焚毁，可反复查看 + 可截图。
-//  ② 只拦「会造成销毁 / 审计」的动作（其余一律原生）：
-//       p_scheduleSnapBurnRecallIfNeededWithMsgId:delaySeconds:reason:   不排焚毁定时
-//       _handleIMPushMsg_privacy_protect_finish_view:msgId:              查看完成不销毁
-//       setupScreenshotAuditManager / requestReportScreenShot            截图不审计、不上报
-//
-// 反汇编判据（保留备查）：
-//   -[SOSnapMsgStateModel shouldBeBurnedForScene:] == (burnState == 2) || (remainingTimeForScene: <= 0)
-//   -[SOSnapMsgStateModel burnState]                ivar @0x30（getter 纯 ldr / setter 纯 str）
-//   -[SOGCMsgLayoutModel  snapBurnState]            ivar（getter 纯 ldr，群聊同构）
-//   -[SOPrivateChatIMManager _handleIMPushMsg_snapchat_state_change:] 内含 setMsgStatus:
+// ── 发送侧：完全原生，一个 hook 都不挂（v1.35.0 的教训）──
+// 曾 hook SOPhotoPrivacyProtectConfig 整组（privacyProtect / banScreenshotAndSave /
+// limitViewTimes / limitViewTimesEnabled / shouldUsePrivacyMode）与相册三入口，导致
+// 「自己点隐私图发送点不了」：shouldUsePrivacyMode 是本机隐私模式总开关，sheet 被吞后点击无响应。
 
-// ---- ① 读层改写（诊断版才读原值；正式版零开销直接返回）----
+// ---- ① 读取端：UI 判据改为「不隐私 / 可查看」----
 static BOOL (*orig_sim_privacyProtect)(id, SEL);
 static BOOL hook_sim_privacyProtect(id self, SEL _cmd) {
     if (kVerboseLog) SSLogOnce(@"pp_protect", @"[隐私图] privacyProtect -> NO");
     return NO;
 }
-static BOOL (*orig_sim_banSS)(id, SEL);
-static BOOL hook_sim_banSS(id self, SEL _cmd) {
-    if (kVerboseLog) SSLogOnce(@"pp_banSS", @"[隐私图] banScreenshotAndSave -> NO");
-    return NO;
-}
-// 观看状态（v1.38.1 核心）：恒返回 3 = 「可查看」态。
-// v1.38.0 曾把它钉成 0，真机日志实锤 —— 点隐私图时原值为 3，我们返回 0 后
-// 点击判定拿到非法状态，图片「点了没效果、点不动」（自己发/对方发都一样）。
-// 合法可看态是 3；看过一次后服务端会写成 4（或 0），这里统一还原为 3 ⇒ 可反复点开。
+
+// 3 = 可查看态。诊断版才读原值打日志；正式版直接返回，连原方法都不调（零额外开销）。
 static NSInteger (*orig_sim_snapchatState)(id, SEL);
 static NSInteger hook_sim_snapchatState(id self, SEL _cmd) {
     if (kVerboseLog) {
@@ -1860,86 +1834,23 @@ static NSInteger hook_sim_snapchatState(id self, SEL _cmd) {
     }
     return 3;
 }
-// 剩余查看次数（v1.38.0 核心）：服务端/本地把它写成 0 也照样返回 999
-static NSInteger (*orig_sim_remainCount)(id, SEL);
-static NSInteger hook_sim_remainCount(id self, SEL _cmd) {
-    if (kVerboseLog) {
-        NSInteger raw = orig_sim_remainCount ? orig_sim_remainCount(self, _cmd) : -1;
-        SSLogChange(@"pp_remainCount", [NSString stringWithFormat:@"[隐私图] privacyRemainCount 原值=%ld -> 999", (long)raw]);
-    }
-    return 999;
-}
-// 限制次数上限：只改读值（999），不动发送侧配置对象
-static NSInteger (*orig_sim_limitTimes)(id, SEL);
-static NSInteger hook_sim_limitTimes(id self, SEL _cmd) {
-    if (kVerboseLog) {
-        NSInteger raw = orig_sim_limitTimes ? orig_sim_limitTimes(self, _cmd) : -1;
-        SSLogChange(@"pp_limitTimes", [NSString stringWithFormat:@"[隐私图] limitViewTimes 原值=%ld -> 999", (long)raw]);
-    }
-    return 999;
-}
-static NSInteger (*orig_sms_burnState)(id, SEL);
-static NSInteger hook_sms_burnState(id self, SEL _cmd) {
-    if (kVerboseLog) {
-        NSInteger raw = orig_sms_burnState ? orig_sms_burnState(self, _cmd) : -1;
-        SSLogChange(@"pp_burnState", [NSString stringWithFormat:@"[隐私图] burnState 原值=%ld -> 0", (long)raw]);
-    }
-    return 0;
-}
-static BOOL (*orig_sms_shouldBurn)(id, SEL, NSInteger);
-static BOOL hook_sms_shouldBurn(id self, SEL _cmd, NSInteger scene) {
-    if (kVerboseLog) {
-        BOOL raw = orig_sms_shouldBurn ? orig_sms_shouldBurn(self, _cmd, scene) : NO;
-        SSLogChange(@"pp_shouldBurn", [NSString stringWithFormat:@"[隐私图] shouldBeBurnedForScene:%ld 原值=%d -> NO",
-                                       (long)scene, (int)raw]);
-    }
-    return NO;
-}
-static double (*orig_sms_remainTime)(id, SEL, NSInteger);
-static double hook_sms_remainTime(id self, SEL _cmd, NSInteger scene) {
-    if (kVerboseLog) {
-        double raw = orig_sms_remainTime ? orig_sms_remainTime(self, _cmd, scene) : 0;
-        SSLogChange(@"pp_remainTime", [NSString stringWithFormat:@"[隐私图] remainingTimeForScene:%ld 原值=%.1f -> 999999",
-                                       (long)scene, raw]);
-    }
-    return 999999.0;
-}
-static NSInteger (*orig_gc_snapBurnState)(id, SEL);
-static NSInteger hook_gc_snapBurnState(id self, SEL _cmd) {
-    if (kVerboseLog) {
-        NSInteger raw = orig_gc_snapBurnState ? orig_gc_snapBurnState(self, _cmd) : -1;
-        SSLogChange(@"pp_gc_burnState", [NSString stringWithFormat:@"[隐私图] GCMsgLayout.snapBurnState 原值=%ld -> 0", (long)raw]);
-    }
-    return 0;
-}
 
-// ---- ② 只拦「销毁 / 审计」三件事 ----
-// 焚毁排期：不转发，本地不排焚毁定时器（服务端推的状态照收，UI 由 ① 层改写）
-static void (*orig_schedBurnRecall)(id, SEL, id, double, id);
-static void hook_schedBurnRecall(id self, SEL _cmd, id msgId, double delay, id reason) {
-    if (kVerboseLog) SSLogOnce(@"pp_schedBurnRecall", @"[隐私图] 跳过焚毁排期 msg=%@ delay=%.1f", msgId, delay);
-}
-// 服务端「查看完成」：不转发，不销毁
+// ---- ② 动作端：不销毁、不审计 ----
+// 服务端「查看完成」推送：不转发，消息不会被标记销毁
 static void (*orig_finishView)(id, SEL, id, id);
 static void hook_finishView(id self, SEL _cmd, id arg, id msgId) {
     if (kVerboseLog) SSLogOnce(@"pp_finish", @"[隐私图] 跳过 privacy_protect_finish_view msg=%@", msgId);
 }
-// 截图审计 / 截图上报：no-op，截图不被检测、不上报
+// 截图审计管理器：不安装，截图不被检测
 static void (*orig_setupAudit)(id, SEL);
 static void hook_setupAudit(id self, SEL _cmd) {
     if (kVerboseLog) SSLogOnce(@"pp_audit_setup", @"[隐私图] 跳过 setupScreenshotAuditManager");
 }
+// 截图上报：兜底不转发。审计入口已被拦、正常路径到不了这里，留着防绕过路径上报
 static void (*orig_reportShot)(id, SEL, id, id, id, id);
 static void hook_reportShot(id self, SEL _cmd, id a, id b, id c, id d) {
     if (kVerboseLog) SSLogOnce(@"pp_audit_report", @"[隐私图] 跳过截图上报");
 }
-
-// ---- ③ 发送侧：全部原生、不 hook（v1.35.0 的教训）----
-// v1.35.0 曾 hook SOPhotoPrivacyProtectConfig 整组（privacyProtect / banScreenshotAndSave /
-// limitViewTimes / limitViewTimesEnabled / shouldUsePrivacyMode）与相册三入口
-// （supportPrivacyProtect / showPrivacyProtectSheet / privateSupportPrivacyProtect），
-// 导致「自己点隐私图发送点不了」：shouldUsePrivacyMode 是本机隐私模式总开关，
-// sheet 被 no-op 后点击完全无响应。v1.36.0 起整块移除，发送侧保持原生。
 
 #pragma mark - 装载
 
@@ -1975,7 +1886,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          SS_LOG_DEFAULT);   // 诊断版默认开，正式版默认关；cfg 可覆盖
 
-        SSLog(@"=== SoulSlim v1.38.1 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.39.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
@@ -2055,38 +1966,18 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         Class youngCfg = SSClass(@"YoungConfigModel");
         SSHook(youngCfg, @"setIsPopTeenWindow:",                     (IMP)&hook_setIsPopTeenWindow, (IMP *)&orig_setIsPopTeenWindow);
 
-        // ── 隐私图片解除（v1.38.0：读层钉死观看状态 + 只注册实测命中链路）──
-        // ① 读层改写
+        // ── 隐私图片解除（v1.39.0：只注册真机实测命中的链路）──
+        // ① 读取端
         Class snapInfo = SSClass(@"SOSnapInfoModel");
-        SSHook(snapInfo, @"privacyProtect",       (IMP)&hook_sim_privacyProtect, (IMP *)&orig_sim_privacyProtect);
-        SSHook(snapInfo, @"banScreenshotAndSave", (IMP)&hook_sim_banSS,          (IMP *)&orig_sim_banSS);
-        SSHook(snapInfo, @"snapchatState",        (IMP)&hook_sim_snapchatState,  (IMP *)&orig_sim_snapchatState);
-        SSHook(snapInfo, @"privacyRemainCount",   (IMP)&hook_sim_remainCount,    (IMP *)&orig_sim_remainCount);
-        SSHook(snapInfo, @"limitViewTimes",       (IMP)&hook_sim_limitTimes,     (IMP *)&orig_sim_limitTimes);
+        SSHook(snapInfo, @"privacyProtect", (IMP)&hook_sim_privacyProtect, (IMP *)&orig_sim_privacyProtect);
+        SSHook(snapInfo, @"snapchatState",  (IMP)&hook_sim_snapchatState,  (IMP *)&orig_sim_snapchatState);
 
-        Class snapState = SSClass(@"SOSnapMsgStateModel");
-        SSHook(snapState, @"shouldBeBurnedForScene:", (IMP)&hook_sms_shouldBurn,  (IMP *)&orig_sms_shouldBurn);
-        SSHook(snapState, @"burnState",               (IMP)&hook_sms_burnState,   (IMP *)&orig_sms_burnState);
-        SSHook(snapState, @"remainingTimeForScene:",  (IMP)&hook_sms_remainTime,  (IMP *)&orig_sms_remainTime);
-
-        Class gcLayout = SSClass(@"SOGCMsgLayoutModel");
-        SSHook(gcLayout, @"snapBurnState", (IMP)&hook_gc_snapBurnState, (IMP *)&orig_gc_snapBurnState);
-
-        // ② 只拦「销毁 / 审计」（其余全部原生，含 _handleIMPushMsg_snapchat_state_change:）
+        // ② 动作端：不销毁、不审计
+        //    注意 _handleIMPushMsg_snapchat_state_change: 一律原生（内含 setMsgStatus:，吞掉会卡「上传中」）
         Class pcImMgr = SSClass(@"SOPrivateChatIMManager");
         SSHook(pcImMgr, @"_handleIMPushMsg_privacy_protect_finish_view:msgId:", (IMP)&hook_finishView, (IMP *)&orig_finishView);
-        SSHook(pcImMgr, @"p_scheduleSnapBurnRecallIfNeededWithMsgId:delaySeconds:reason:", (IMP)&hook_schedBurnRecall, NULL);
-
         SSHook(pcvc, @"setupScreenshotAuditManager", (IMP)&hook_setupAudit, NULL);
-        Class shotReq = SSClass(@"SOUploadShotScreenRequest");
-        SSHook(shotReq, @"requestReportScreenShot:onSuccess:onFailure:onFinish:", (IMP)&hook_reportShot, NULL);
-
-        // ③ 发送侧完全不 hook（SOPhotoPrivacyProtectConfig / 相册隐私入口）
-        // ④ 以下方法一律恢复原生（v1.36.0 曾 hook）：
-        //    _handleIMPushMsg_snapchat_state_change:  ← 内含 setMsgStatus:，吞掉它就卡「上传中」
-        //    p_applySnapBurnUpdateForRecallMessageOnMainThread:
-        //    setBurnState: / setSnapBurnState:
-        //    SOSnapMsgBurnTimer / SOSnapBurnDelayCalculator / SOPCSnapBurnRecallScheduler
-        //    SOSnapInfoModel.snapchatState（仅观察日志，无功能价值）
+        SSHook(SSClass(@"SOUploadShotScreenRequest"),
+               @"requestReportScreenShot:onSuccess:onFailure:onFinish:", (IMP)&hook_reportShot, NULL);
     }
 }
