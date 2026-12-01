@@ -6,15 +6,11 @@ on:
 
 jobs:
   build:
+    # macOS 15（arm64 池）排队最少的一档；但同一个 run 里再开第二个 job 就要再排一次队，
+    # 实测第二档经常排队 10 分钟以上、甚至被 GitHub 直接 cancel。
+    # 所以改成「一个 job 顺序编两个变体」，只申请一次 runner，log 与 nolog 一起出。
     runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - log: 1
-            suffix: log
-          - log: 0
-            suffix: nolog
+    timeout-minutes: 30
     steps:
       - name: Checkout
         run: |
@@ -47,52 +43,60 @@ jobs:
           cd ..
           rm -rf sdkrepo
 
-      - name: Build
+      - name: Build both variants (log + nolog)
         run: |
           set -o pipefail
-          make package LOG_DEFAULT=${{ matrix.log }} 2>&1 | tee build.log
+          : > build.log
+          for pair in "1:log" "0:nolog"; do
+            LOG="${pair%%:*}"; SUF="${pair##*:}"
+            echo "=========== build LOG_DEFAULT=$LOG ($SUF) ===========" | tee -a build.log
+            make clean >/dev/null 2>&1 || true
+            rm -rf .theos packages
+            mkdir -p packages
+            make package LOG_DEFAULT=$LOG 2>&1 | tee -a build.log
 
-      - name: Fix dependency install name in staged dylib (-> @executable_path)
-        # TrollFools 把 dylib 放进 app 的 @executable_path/Frameworks/，故把对
-        # CydiaSubstrate 的依赖改写为该路径，运行时 loader 才能找到 ellekit。
-        run: |
-          set -o pipefail
-          {
-            DYLIB=$(find .theos/_ -name 'SoulSlim.dylib' | head -1)
-            if [ -z "$DYLIB" ]; then echo "ERROR: staged dylib not found"; find .theos -name '*.dylib' | head; exit 1; fi
-            CUR=$(otool -L "$DYLIB" | grep -i 'CydiaSubstrate.framework/CydiaSubstrate' | awk '{print $1}' | head -1)
-            echo "staged dylib: $DYLIB"
-            echo "current CydiaSubstrate dep: $CUR"
-            echo "before:"; otool -L "$DYLIB" | grep -i cydiasubstrate || true
-            if [ -n "$CUR" ]; then
-              install_name_tool -change "$CUR" @executable_path/Frameworks/CydiaSubstrate.framework/CydiaSubstrate "$DYLIB"
-            else
-              echo "WARN: dylib 中未发现 CydiaSubstrate 依赖！"
-            fi
-            ldid -S "$DYLIB"
-            echo "after:"; otool -L "$DYLIB" | grep -i cydiasubstrate || true
-            rm -f packages/*.deb
-            dpkg-deb -b .theos/_ "packages/soulslim_${{ matrix.suffix }}.deb"
-            echo "=== deb contents ==="; dpkg-deb -c "packages/soulslim_${{ matrix.suffix }}.deb"
-          } 2>&1 | tee -a build.log
+            # TrollFools 把 dylib 放进 app 的 @executable_path/Frameworks/，故把对
+            # CydiaSubstrate 的依赖改写为该路径，运行时 loader 才能找到 ellekit。
+            {
+              DYLIB=$(find .theos/_ -name 'SoulSlim.dylib' | head -1)
+              if [ -z "$DYLIB" ]; then echo "ERROR: staged dylib not found"; find .theos -name '*.dylib' | head; exit 1; fi
+              CUR=$(otool -L "$DYLIB" | grep -i 'CydiaSubstrate.framework/CydiaSubstrate' | awk '{print $1}' | head -1)
+              echo "staged dylib: $DYLIB"
+              echo "current CydiaSubstrate dep: $CUR"
+              if [ -n "$CUR" ]; then
+                install_name_tool -change "$CUR" @executable_path/Frameworks/CydiaSubstrate.framework/CydiaSubstrate "$DYLIB"
+              else
+                echo "WARN: dylib 中未发现 CydiaSubstrate 依赖！"
+              fi
+              ldid -S "$DYLIB"
+              echo "after:"; otool -L "$DYLIB" | grep -i cydiasubstrate || true
+              rm -f packages/*.deb
+              dpkg-deb -b .theos/_ "packages/soulslim_$SUF.deb"
+              echo "=== deb contents ==="; dpkg-deb -c "packages/soulslim_$SUF.deb"
+              cp -f "$DYLIB" "SoulSlim-$SUF.dylib"
+              ls -l "packages/soulslim_$SUF.deb" "SoulSlim-$SUF.dylib"
+            } 2>&1 | tee -a build.log
+          done
 
       - name: Upload build log (always, for diagnostics)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log-${{ matrix.suffix }}
+          name: build-log
           path: build.log
 
-      - name: Upload dylib (直接给 TrollFools 用的单文件)
-        if: success()
+      - name: Upload log variant (deb + dylib)
         uses: actions/upload-artifact@v4
         with:
-          name: SoulSlim-dylib-${{ matrix.suffix }}
-          path: .theos/_/**/SoulSlim.dylib
+          name: SoulSlim-log-var
+          path: |
+            packages/soulslim_log.deb
+            SoulSlim-log.dylib
 
-      - name: Upload deb
-        if: success()
+      - name: Upload nolog variant (deb + dylib)
         uses: actions/upload-artifact@v4
         with:
-          name: SoulSlim-rootless-${{ matrix.suffix }}
-          path: packages/*.deb
+          name: SoulSlim-nolog-var
+          path: |
+            packages/soulslim_nolog.deb
+            SoulSlim-nolog.dylib
