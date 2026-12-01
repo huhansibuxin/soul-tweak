@@ -2019,8 +2019,9 @@ static void ss_img_gc(void) {
     NSMutableArray *infos = [NSMutableArray arrayWithCapacity:files.count];
     for (NSString *f in files) {
         NSString *p = [dir stringByAppendingPathComponent:f];
-        NSData *head = [[NSData alloc] initWithContentsOfFile:p options:0
-                                                        range:NSMakeRange(0, 12) error:NULL];
+        NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:p];
+        NSData *head = fh ? [fh readDataOfLength:12] : nil;
+        [fh closeFile];
         if (head && !ss_data_is_image(head)) {   // v1.41.0 误存的 tab json 等，顺手清掉
             [fm removeItemAtPath:p error:NULL];
             continue;
