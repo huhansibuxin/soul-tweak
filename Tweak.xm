@@ -2386,10 +2386,11 @@ static const void *kSSSnapModelKey = &kSSSnapModelKey;
 static NSString *ss_cell_msgid(id cell) {
     id model = objc_getAssociatedObject(cell, kSSSnapModelKey);
     if (!model) return nil;
-    if ([model respondsToSelector:@selector(msgId)]) {
-        id mid = [model msgId];
+    SEL sel = @selector(msgId);
+    if ([model respondsToSelector:sel]) {
+        id mid = ((id (*)(id, SEL))objc_msgSend)(model, sel);
         if ([mid isKindOfClass:[NSString class]]) return mid;
-        if ([mid respondsToSelector:@selector(stringValue)]) return [mid stringValue];
+        if ([mid isKindOfClass:[NSNumber class]]) return [(NSNumber *)mid stringValue];
     }
     return nil;
 }
