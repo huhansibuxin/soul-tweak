@@ -1,6 +1,14 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.39.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.40.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.40.0：截图黑屏解除 ──
+//    隐私图能截到，但截出来是黑的/空白 —— Soul 用 iOS 通用防截屏套路：内容塞进 secure
+//    UITextField 容器，系统在截屏 / 录屏时把 secure 层抹成黑屏。
+//    证据：主程序有 setSecureTextEntry: 的 selref 但无任何 ObjC 类归属它（调用点落在 Swift 侧，
+//    属性类型串 _TtC13SoulChatUIKit13SOCPImageView + screenShotView）；
+//    isSecure / captureDisabled 只属于 socket / YYTextMagnifier，不是私有窗口 secure。
+//    本版 hook 掉 secure 设置：仅对「≥40% 屏占比 + 无文本」的容器放开，登录/支付密码框不受影响。
 //
 //  ── v1.39.0：隐私图功能定稿（正式版）──
 //    v1.38.1 老板实测「可以一直查看了」，按真机日志只留 4 条真实命中链路：
@@ -1852,6 +1860,41 @@ static void hook_reportShot(id self, SEL _cmd, id a, id b, id c, id d) {
     if (kVerboseLog) SSLogOnce(@"pp_audit_report", @"[隐私图] 跳过截图上报");
 }
 
+// ---- ③ 截屏黑屏解除（v1.40.0）----
+// 现象：隐私图能截到「一张全黑/空白的图」，因为 Soul 用的是 iOS 通用防截屏套路 ——
+//   把内容视图塞进一个 secure UITextField 容器，系统在截屏 / 录屏时会把 secure 层抹成黑屏。
+// 二进制证据（Soul_New 主程序）：
+//   · __objc_methname 里有 setSecureTextEntry: 的 selref，但**没有任何 ObjC 类定义/归属它**
+//     ⇒ 调用点落在 Swift 侧（属性类型串实锤 `_TtC13SoulChatUIKit13SOCPImageView` + `screenShotView`）；
+//   · isSecure / captureDisabled 全二进制只属于 socket / YYTextMagnifier，与视图无关 ⇒ 不是私有窗口 secure。
+// 解法：让 secure 永远设不上。只对「≥40% 屏幕面积的空文本容器」放开；
+//   Soul 自己的登录 / 支付密码框（小尺寸、有输入）照常保持 secure，不影响安全性。
+static void (*orig_tf_setSecure)(id, SEL, BOOL);
+static void hook_tf_setSecure(id self, SEL _cmd, BOOL secure) {
+    BOOL unblock = NO;
+    if (secure) {
+        UIView *v = (UIView *)self;
+        CGRect f = v.bounds;
+        UIWindow *w = v.window;
+        CGRect s = w ? w.bounds : [UIScreen mainScreen].bounds;
+        CGFloat area = f.size.width * f.size.height;
+        CGFloat screenArea = s.size.width * s.size.height;
+        BOOL fullSize = (screenArea > 0) && (area >= screenArea * 0.4);
+        BOOL emptyText = YES;
+        if ([self isKindOfClass:[UITextField class]]) {
+            NSString *t = [(UITextField *)self text];
+            emptyText = (t.length == 0);
+        }
+        unblock = fullSize && emptyText;
+    }
+    if (kVerboseLog && secure) {
+        SSLogOnce(@"cap_secure", @"[截屏] secure 容器 %@ bounds=%@ -> %@",
+                  NSStringFromClass([self class]), NSStringFromCGRect(((UIView *)self).bounds),
+                  unblock ? @"解除" : @"保持");
+    }
+    if (orig_tf_setSecure) orig_tf_setSecure(self, _cmd, unblock ? NO : secure);
+}
+
 #pragma mark - 装载
 
 static Class SSClass(NSString *name) {
@@ -1886,7 +1929,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          SS_LOG_DEFAULT);   // 诊断版默认开，正式版默认关；cfg 可覆盖
 
-        SSLog(@"=== SoulSlim v1.39.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.40.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
@@ -1979,5 +2022,8 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(pcvc, @"setupScreenshotAuditManager", (IMP)&hook_setupAudit, NULL);
         SSHook(SSClass(@"SOUploadShotScreenRequest"),
                @"requestReportScreenShot:onSuccess:onFailure:onFinish:", (IMP)&hook_reportShot, NULL);
+
+        // ③ 截屏黑屏解除：Soul 把隐私图塞进 secure UITextField 容器，让 secure 设不上
+        SSHook(SSClass(@"UITextField"), @"setSecureTextEntry:", (IMP)&hook_tf_setSecure, (IMP *)&orig_tf_setSecure);
     }
 }
