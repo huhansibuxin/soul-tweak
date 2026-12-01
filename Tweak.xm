@@ -1993,10 +1993,9 @@ static void ss_img_gc(void) {
 typedef void (^SSSDCompletion)(UIImage *, NSData *, NSError *, NSInteger, BOOL, NSURL *);
 static id (*orig_sd_load_ctx)(id, SEL, NSURL *, NSUInteger, id, id, id);
 static id hook_sd_load_ctx(id self, SEL _cmd, NSURL *url, NSUInteger options,
-                           id context, id progress, id completed) {
+                           id context, id progress, SSSDCompletion completed) {
     NSString *key = url.absoluteString;
     NSString *path = ss_img_path(key);
-    id completedCopy = completed;   // strong 持有，保证异步回调期间原件不被释放
     SSSDCompletion done = ^(UIImage *image, NSData *data, NSError *error,
                             NSInteger cacheType, BOOL finished, NSURL *imageURL) {
         if (image && data.length > 0 && finished && path) {
@@ -2020,10 +2019,10 @@ static id hook_sd_load_ctx(id self, SEL _cmd, NSURL *url, NSUInteger options,
                              error.localizedDescription ?: @"(nil)", key]);
             }
         }
-        if (completedCopy) ((__bridge SSSDCompletion)completedCopy)(image, data, error, cacheType, finished, imageURL);
+        if (completed) completed(image, data, error, cacheType, finished, imageURL);
     };
     if (!orig_sd_load_ctx) {
-        if (completedCopy) ((__bridge SSSDCompletion)completedCopy)(nil, nil, nil, 0, YES, url);
+        if (completed) completed(nil, nil, nil, 0, YES, url);
         return nil;
     }
     return orig_sd_load_ctx(self, _cmd, url, options, context, progress, done);
