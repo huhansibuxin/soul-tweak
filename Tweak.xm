@@ -1,6 +1,26 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.44.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.45.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.45.0：查清「销毁到底在服务器还是本地」= 服务器（token 到期），改用自带查看器──
+//    老板实测 v1.44.0：不点叉、等 5 秒走完，图还是被销毁。真机日志（313KB）证据链：
+//      · `[销毁]` 相关日志 0 条：isSnapBurned / snapBurnState / setSnapBurnState: /
+//        p_persistSnapBurnedState: / sendSnapBurnRecallIMMessageWithMsgId:to: 全部没被调用
+//        ⇒ 客户端的销毁状态机根本没参与，v1.44.0 的拦截打在了空处；
+//      · `真失败` 0 条、空白图一次加载都没有 ⇒ 不是加载失败，是 UI 压根没发起加载；
+//      · 直接查设备上的 IM 数据库 Documents/SOIMDB/Souler_*.db：
+//        snap 消息（msgType=32）的 ext 里 `token` 完整、`state`/`snapchatState`=4，
+//        mediaString 为空 ⇒ 本地什么都没删，图片从来不是本地资源。
+//    机制（二进制字符串实锤）：snap 图片要靠 token 调 `snapchat/url` 现换地址
+//      （`] requestPreview: calling snapchat/url, token=`），换不出来就渲染
+//      `privatechat_resource/ic_snap_pic_bg_expired`（到期占位图）⇒ 老板看到的空白。
+//      所以销毁 = 服务端 token 到期，本地无解，只能自己留底再自己显示。
+//    本版做法：
+//      ① 缓存落盘时按 URL 末尾 13 位时间戳建硬链接索引 idx_<ts>.img（同 inode，不占额外空间；
+//         实测该时间戳 ≈ msgId/100000，误差几十毫秒）；
+//      ② 点开 snap 图时用 msgId 反查本地图，命中就用自己的全屏查看器（黑底/缩放/单击关闭），
+//         完全不触发服务端的换图接口 ⇒ token 到期也照看不误，且天然可反复查看、可截图；
+//      ③ 没命中（第一次看）才走原生预览，看完自动落盘，之后就走②。
 //
 //  ── v1.44.0：真正的销毁判据是 snapBurnState（v1.43.0 的定时器 hook 全部零命中）──
 //    真机日志（v1.43.0，68KB）实锤：`[销毁]` 一条都没有 ⇒ 5 秒倒计时 + 缩小动画
@@ -2033,9 +2053,73 @@ static NSString *ss_img_path(NSString *url) {
     return [ss_img_dir() stringByAppendingPathComponent:[hex stringByAppendingString:@".img"]];
 }
 
+
+// ---- 消息级索引（v1.45.0）----
+// 为什么要它：snap 消息本地只存 token、不存 URL，图片是拿 token 调 snapchat/url 现换地址，
+// 服务端 token 到期后换不出来 ⇒ Swift 侧直接渲染 ic_snap_pic_bg_expired ⇒ Boss 看到的空白。
+// 但 SDWebImage 换到的真实地址形如
+//   https://china-chat-img.soulapp.cn/image/2026-12-01/<uuid>-<13位毫秒时间戳>.png
+// 而这个 13 位时间戳 ≈ msgId/100000（实测 msgId 179611393384040128 ↔ URL 1796113933882，差 42ms）。
+// 于是落盘时顺手用硬链接建一个 idx_<ts>.img 索引（同一 inode，不额外占空间），
+// 之后就能靠 msgId 反查本地图片，服务端到期也不影响。
+static long long ss_ts_from_url(NSURL *url) {
+    NSString *s = url.lastPathComponent;
+    if (s.length == 0) return 0;
+    NSRange dot = [s rangeOfString:@"." options:NSBackwardsSearch];
+    if (dot.location != NSNotFound) s = [s substringToIndex:dot.location];
+    NSRange dash = [s rangeOfString:@"-" options:NSBackwardsSearch];
+    if (dash.location != NSNotFound) s = [s substringFromIndex:dash.location + 1];
+    if (s.length != 13) return 0;
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c < '0' || c > '9') return 0;
+    }
+    return s.longLongValue;
+}
+
+static NSString *ss_idx_path_for_ts(long long ts) {
+    return [ss_img_dir() stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"idx_%lld.img", ts]];
+}
+
+// 硬链接建索引：失败（已存在 / 不支持）都忽略，不影响主流程
+static void ss_img_index_link(NSString *path, NSURL *url) {
+    long long ts = ss_ts_from_url(url);
+    if (ts <= 0 || path.length == 0) return;
+    NSString *idx = ss_idx_path_for_ts(ts);
+    if ([[NSFileManager defaultManager] fileExistsAtPath:idx]) return;
+    if (link(path.fileSystemRepresentation, idx.fileSystemRepresentation) == 0) {
+        if (kVerboseLog) SSLogOnce(@"idx_link", @"[图索引] 建立 msg 索引 ts=%lld", ts);
+    }
+}
+
+// 用 msgId 反查本地图片：msgId/100000 与 URL 时间戳比对，允许 3 秒误差
+static UIImage *ss_img_for_msgid(NSString *msgId) {
+    if (msgId.length < 14) return nil;
+    long long ts = msgId.longLongValue / 100000LL;
+    if (ts <= 0) return nil;
+    NSString *dir = ss_img_dir();
+    NSArray *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:NULL];
+    long long bestDelta = -1;
+    NSString *bestPath = nil;
+    for (NSString *f in files) {
+        if (![f hasPrefix:@"idx_"] || f.length < 12) continue;
+        NSString *num = [f substringWithRange:NSMakeRange(4, f.length - 8)];
+        long long t = num.longLongValue;
+        if (t <= 0) continue;
+        long long d = (t > ts) ? (t - ts) : (ts - t);
+        if (d > 3000) continue;
+        if (bestPath && d >= bestDelta) continue;
+        bestDelta = d;
+        bestPath = [dir stringByAppendingPathComponent:f];
+    }
+    if (!bestPath) return nil;
+    NSData *d = [NSData dataWithContentsOfFile:bestPath];
+    return d.length ? [UIImage imageWithData:d] : nil;
+}
+
 // 轻量清理：每写 300 张检查一次，超过 900 张就删最旧的（只删本目录，绝不碰别的路径）
-static NSInteger gSSCacheWrites = 0;
-static void ss_img_gc(void) {
+static NSInteger gSSCacheWrites = 0;static void ss_img_gc(void) {
     if (++gSSCacheWrites % 300 != 0) return;
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *dir = ss_img_dir();
@@ -2085,6 +2169,7 @@ static id hook_sd_load_ctx(id self, SEL _cmd, NSURL *url, NSUInteger options,
             NSData *payload = (data.length > 0 && ss_data_is_image(data)) ? data : nil;
             if (!payload) payload = UIImageJPEGRepresentation(image, 0.95);
             if (payload.length > 0 && [payload writeToFile:path atomically:YES]) {
+                ss_img_index_link(path, url);
                 ss_img_gc();
                 if (kVerboseLog) {
                     SSLogOnce([@"img_cache_" stringByAppendingString:urlTag],
@@ -2235,6 +2320,103 @@ static void hook_gcHandleGroupBurned(id self, SEL _cmd, id m) {
     if (kVerboseLog) SSLogOnce(@"burn_grp", @"[销毁] 拦截群聊焚毁处理");
 }
 
+// ---- ⑦ 自带查看器（v1.45.0）----
+// 结论：销毁发生在服务端（token 到期后 snapchat/url 换不出图片地址），本地数据库里
+// token / state / 消息记录一个都没少 ⇒ 客户端没有任何"删除"动作，改客户端状态机无效。
+// 唯一可行的路子：图片第一次成功加载时就落到本地（④ 已做），之后点开直接用本地图显示，
+// 完全绕开服务端的换图接口。这里给一个极简全屏查看器：黑底、适应屏幕、双指缩放、单击关闭。
+@interface SSSnapViewerVC : UIViewController <UIScrollViewDelegate>
+@property (nonatomic, strong) UIImage *image;
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) UIImageView *imageView;
+@end
+
+@implementation SSSnapViewerVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor blackColor];
+
+    UIScrollView *sv = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    sv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    sv.delegate = self;
+    sv.minimumZoomScale = 1.0;
+    sv.maximumZoomScale = 4.0;
+    sv.showsVerticalScrollIndicator = NO;
+    sv.showsHorizontalScrollIndicator = NO;
+    [self.view addSubview:sv];
+
+    UIImageView *iv = [[UIImageView alloc] initWithImage:self.image];
+    iv.contentMode = UIViewContentModeScaleAspectFit;
+    iv.frame = sv.bounds;
+    iv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    iv.userInteractionEnabled = YES;
+    [sv addSubview:iv];
+
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(ss_close)];
+    [sv addGestureRecognizer:tap];
+
+    self.scrollView = sv;
+    self.imageView = iv;
+}
+
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
+    return self.imageView;
+}
+
+- (void)ss_close {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (BOOL)prefersStatusBarHidden { return YES; }
+@end
+
+static UIViewController *ss_top_vc(void) {
+    UIWindow *key = nil;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        if (w.isKeyWindow) { key = w; break; }
+    }
+    if (!key) key = [UIApplication sharedApplication].keyWindow;
+    UIViewController *vc = key.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+
+// 把 cell 当前的消息模型挂到 cell 上，点击时才拿得到 msgId
+static const void *kSSSnapModelKey = &kSSSnapModelKey;
+static NSString *ss_cell_msgid(id cell) {
+    id model = objc_getAssociatedObject(cell, kSSSnapModelKey);
+    if (!model) return nil;
+    if ([model respondsToSelector:@selector(msgId)]) {
+        id mid = [model msgId];
+        if ([mid isKindOfClass:[NSString class]]) return mid;
+        if ([mid respondsToSelector:@selector(stringValue)]) return [mid stringValue];
+    }
+    return nil;
+}
+
+static void (*orig_snapcell_update)(id, SEL, id);
+static void hook_snapcell_update(id self, SEL _cmd, id model) {
+    if (orig_snapcell_update) orig_snapcell_update(self, _cmd, model);
+    if (model) objc_setAssociatedObject(self, kSSSnapModelKey, model, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// tapCover 内部就是 `if (self.tapCoverImageBlock) blk();`，拦住它即可完全接管点击
+static void (*orig_snapcell_tapCover)(id, SEL);
+static void hook_snapcell_tapCover(id self, SEL _cmd) {
+    NSString *mid = ss_cell_msgid(self);
+    UIImage *cached = mid ? ss_img_for_msgid(mid) : nil;
+    if (cached) {
+        if (kVerboseLog) SSLogOnce(@"cap_viewer", @"[查看器] 本地命中，走自带查看器 msg=%@", mid);
+        SSSnapViewerVC *vc = [[SSSnapViewerVC alloc] init];
+        vc.image = cached;
+        vc.modalPresentationStyle = UIModalPresentationFullScreen;
+        [ss_top_vc() presentViewController:vc animated:YES completion:nil];
+        return;   // 不转发：Soul 自己的预览会因 token 过期显示空白
+    }
+    if (kVerboseLog) SSLogOnce(@"cap_viewer_miss", @"[查看器] 本地无图，走原生预览 msg=%@", mid);
+    if (orig_snapcell_tapCover) orig_snapcell_tapCover(self, _cmd);
+}
+
 #pragma mark - 装载
 
 static Class SSClass(NSString *name) {
@@ -2269,7 +2451,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          SS_LOG_DEFAULT);   // 诊断版默认开，正式版默认关；cfg 可覆盖
 
-        SSLog(@"=== SoulSlim v1.44.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.45.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
@@ -2400,6 +2582,12 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         // ⑥-d 群聊：同样的焚毁回调
         SSHook(SSClass(@"SOGCViewController"), @"handleGroupSnapMsgBurned:",
                (IMP)&hook_gcHandleGroupBurned, (IMP *)&orig_gcHandleGroupBurned);
+
+        // ⑦ 自带查看器：有本地图就直接显示，彻底绕开服务端换图接口（token 到期也能看）
+        Class snapCell = SSClass(@"SOSnapBaseCell");
+        SSHook(snapCell, @"updateSubclassingUIWithChatMessageModel:",
+               (IMP)&hook_snapcell_update, (IMP *)&orig_snapcell_update);
+        SSHook(snapCell, @"tapCover", (IMP)&hook_snapcell_tapCover, (IMP *)&orig_snapcell_tapCover);
 
         // ④ 图片本地缓存：SDWebImage 下载成功即落盘，加载失败从本地兜底（应对服务端阅后销毁）
         Class sdMgr = SSClass(@"SDWebImageManager");
