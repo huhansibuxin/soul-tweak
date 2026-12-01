@@ -1,6 +1,22 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.46.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.47.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.47.0：缓存改址 + 纯净版真正剥离日志（老板点名）──
+//    ① 缓存目录 Documents/ss_img_cache → **Library/SoulSlim**
+//       旧位置会被 App 的「清理缓存 / 清理聊天文件」扫到，一清图片全没；
+//       Library 是私有数据目录（只有 Library/Caches 与 tmp 算缓存），系统和 App 的清理都
+//       不碰这里，卸载/重装除外。文件名直接用真实扩展名（<13位毫秒时间戳>.jpg/.png/…），
+//       在 Filza 里能直接预览缩略图 —— 老板要能自己翻看。
+//       v1.45.0 的「硬链接 idx_<ts>.img」索引随之取消：文件名本身就是 msgId 索引，
+//       目录里不再有重复项。启动时后台迁移一次：只搬能对上 msg 的图，老垃圾（头像/图标，
+//       当年缓存没过滤攒下的）随老目录一起删掉。
+//    ② 纯净版改为**编译期剥离**（对齐 airpods-volume 的 APVLog.h / SOISM 的 sm_log）：
+//       诊断版 SS_LOG_DEFAULT=1 → SSLog/SSLogOnce/SSLogChange 转发真实实现，运行期还能 cfg 关；
+//       纯净版 SS_LOG_DEFAULT=0 → 三个入口宏展开成 ((void)0)，**调用点参数不求值**，
+//       格式化字面量根本不进二进制；日志实现整段（#if SS_LOG_ON）不编译；
+//       诊断用的 SSLogBarState/SSHitChain 也整段剔除，kVerboseLog 退化成常量 0。
+//       ⇒ 纯净版才是真正的「没有日志代码」，不再是「有代码但默认不执行」。
 //
 //  ── v1.46.0：定稿版 —— 只留真机实测命中的链路，删掉全部零命中代码 ──
 //    真机日志（v1.45.0，522KB）实测命中（第一次走原生、第二次起走自带查看器，老板已确认可用）：
@@ -633,9 +649,19 @@ static BOOL kDefaultToChat  = YES;   // 默认落聊天页（启动期改写 App
 static BOOL kChatReload     = YES;   // 聊天列表页出现后补数据重载（多次重试）
 static BOOL kBlockHomeSwipe = YES;   // 禁用单聊页「右滑进入对方空间」
 #ifndef SS_LOG_DEFAULT
-#define SS_LOG_DEFAULT 0   // 0=剥离日志（正式版）  1=默认开日志（诊断版，CI 传 -DSS_LOG_DEFAULT=1）
+#define SS_LOG_DEFAULT 0   // 0=纯净版（编译期完全剥离日志）  1=诊断版（CI 传 -DSS_LOG_DEFAULT=1）
 #endif
-static BOOL kVerboseLog     = SS_LOG_DEFAULT;   // 编译期默认（0=剥离 / 1=诊断）；运行期 cfg log=1/0 可覆盖
+// v1.47.0：对齐 airpods-volume / SOISM 的「编译期剥离」做法 ——
+//   诊断版：三个日志入口转发到真实实现，运行期还能被 cfg log=0/1 关掉；
+//   纯净版：入口宏展开成 ((void)0)，**调用点参数不求值**，格式化字面量根本不进二进制，
+//          日志实现整段（#if SS_LOG_ON）连编译都不编译 ⇒ 真正的"无日志版"，不是运行时开关。
+#define SS_LOG_ON (SS_LOG_DEFAULT != 0)
+
+#if SS_LOG_ON
+static BOOL kVerboseLog = SS_LOG_DEFAULT;   // 编译期默认；运行期 cfg log=1/0 可覆盖
+#else
+#define kVerboseLog 0                       // 纯净版：常量 0，所有 if (kVerboseLog) 恒假
+#endif
 
 // 编译期水印：下载后 `strings SoulSlim.dylib | grep SoulSlim_BUILD` 即可确认
 // -DSS_LOG_DEFAULT 是否真的送达 clang（v1.38.0 踩过一次：两个包字节完全相同）
@@ -654,11 +680,27 @@ static BOOL kAigcAction     = YES;
 
 #pragma mark - 日志
 
+// 三个入口的宏：必须在函数定义之前声明，纯净版才能把调用点整个抹掉。
+#if SS_LOG_ON
+static void SSLogImpl(NSString *fmt, ...);
+static void SSLogOnceImpl(NSString *key, NSString *fmt, ...);
+static void SSLogChangeImpl(NSString *key, NSString *fmt, ...);
+#define SSLog(...)            SSLogImpl(__VA_ARGS__)
+#define SSLogOnce(key, ...)   SSLogOnceImpl((key), __VA_ARGS__)
+#define SSLogChange(key, ...) SSLogChangeImpl((key), __VA_ARGS__)
+#else
+// 纯净版：宏什么都不做，参数不求值 ⇒ 字符串字面量、stringWithFormat 全部被预处理丢弃
+#define SSLog(...)            ((void)0)
+#define SSLogOnce(key, ...)   ((void)0)
+#define SSLogChange(key, ...) ((void)0)
+#endif
+
+#if SS_LOG_ON
 static NSString *SSLogPath(void) {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/soulslim.log"];
 }
 
-static void SSLog(NSString *fmt, ...) {
+static void SSLogImpl(NSString *fmt, ...) {
     if (!kVerboseLog) return;
     va_list ap; va_start(ap, fmt);
     NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
@@ -671,7 +713,7 @@ static void SSLog(NSString *fmt, ...) {
 
 // 去重日志：同一个 key 最多写 N 条（底栏 layoutSubviews 是高频路径，排查时不能刷爆日志）。
 // 专门给「状态快照 / 未识别角色 / 命中探针」这类会反复触发的诊断用。
-static void SSLogOnce(NSString *key, NSString *fmt, ...) {
+static void SSLogOnceImpl(NSString *key, NSString *fmt, ...) {
     if (!kVerboseLog) return;
     static NSMutableDictionary<NSString *, NSNumber *> *seen = nil;
     if (!seen) seen = [NSMutableDictionary dictionary];
@@ -681,15 +723,19 @@ static void SSLogOnce(NSString *key, NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
-    SSLog(@"[%@] %@", key, msg);
+    SSLogImpl(@"[%@] %@", key, msg);
 }
 
 // 变化日志：同 key 的内容与上次**不同**才写一条（v1.36.0）。
 // 用于 snap 状态机这类「同一方法反复被调、但值会随首次/二次查看变化」的诊断——
 // SSLogOnce 有 6 条上限，第一次点开就把额度用光，看不到第二次的状态，故单独一套。
 // 每 key 上限 40 条，防滚动列表把日志刷爆。
-static void SSLogChange(NSString *key, NSString *msg) {
-    if (!kVerboseLog || !msg) return;
+static void SSLogChangeImpl(NSString *key, NSString *fmt, ...) {
+    if (!kVerboseLog || !fmt) return;
+    va_list ap; va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    if (!msg) return;
     static NSMutableDictionary<NSString *, NSString *> *lastMsg = nil;
     static NSMutableDictionary<NSString *, NSNumber *> *cnt = nil;
     static dispatch_once_t once;
@@ -704,8 +750,9 @@ static void SSLogChange(NSString *key, NSString *msg) {
         cnt[key]     = @(n + 1);
         lastMsg[key] = msg;
     }
-    SSLog(@"[%@] %@", key, msg);
+    SSLogImpl(@"[%@] %@", key, msg);
 }
+#endif
 
 #pragma mark - 工具
 
@@ -1371,6 +1418,7 @@ static void SSRelayoutTabBarWithButtons(id bar, NSArray<UIView *> *btns) {
 //   ① 四个角色的按钮位置/hidden/alpha/交互；
 //   ② 「自己」按钮**中心**的命中链 —— 一眼看出它是被自己按钮接住，还是被某个浮层吃掉。
 //      （「自己点不动」只要复现一次，这行日志就能判定是「按钮被搬走」还是「被遮挡」。）
+#if SS_LOG_ON   // 纯净版整段不编译（连 "BAR hit(自己中心 ..." 这类字面量都不进二进制）
 static NSString *SSHitChain(UIView *v) {
     NSMutableString *s = [NSMutableString string];
     int n = 0;
@@ -1417,6 +1465,8 @@ static void SSLogBarState(UIView *barV) {
         SSLog(@"BAR   gesture %@ en=%d", NSStringFromClass([g class]), (int)g.enabled);
 }
 
+#endif
+
 // 每轮 layout 一次到位：按钮列表只扫一遍，hiding / relayout / neutralize 复用同一份。
 //（原来 hiding / relayout / neutralize 各自扫一遍 subviews，是底栏最热路径上的重复开销。）
 static void SSRefreshTabBar(id bar) {
@@ -1427,7 +1477,9 @@ static void SSRefreshTabBar(id bar) {
     SSClassifyRoles(barV, btns);                // ① 先归类（角色表是全流程的判据）
     SSApplyTabBarHidingWithButtons(bar, btns);  // ② 藏星球 / 发布
     SSRelayoutTabBarWithButtons(bar, btns);     // ③ 按角色摆位 + 文字/图标/手势
+#if SS_LOG_ON
     SSLogBarState(barV);                        // ④ 诊断快照（log=1，去重）
+#endif
 }
 
 #pragma mark - SOTabBar hooks
@@ -2064,17 +2116,29 @@ static BOOL ss_is_cancel_error(NSError *e) {
     return [d containsString:@"cancel"];
 }
 
+// ---- 缓存目录（v1.47.0 改址，老板要求）----
+//   ① 不能被「清理缓存」清掉：旧位置 Documents/ss_img_cache 会被 App 的清理缓存/清聊天文件扫到，
+//      一清就全没；新位置 Library/SoulSlim 属于私有数据目录，系统和 App 的「清理缓存」
+//      只清 Library/Caches 与 tmp，不碰这里（卸载/重装除外）；
+//   ② 自己能翻看：文件名直接用真实扩展名（<13位毫秒时间戳>.jpg/.png/…），Filza 直接预览。
 static NSString *ss_img_dir(void) {
     static NSString *dir = nil;
     if (!dir) {
-        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        dir = [docs stringByAppendingPathComponent:@"ss_img_cache"];
+        NSString *lib = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
+        dir = [lib stringByAppendingPathComponent:@"SoulSlim"];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir
                                   withIntermediateDirectories:YES attributes:nil error:NULL];
     }
     return dir;
 }
 
+// 老目录（v1.45/v1.46 用的）：只在启动迁移时读一次
+static NSString *ss_img_dir_legacy(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    return [docs stringByAppendingPathComponent:@"ss_img_cache"];
+}
+
+// 无时间戳的普通图按 URL 的 md5 存（只有加载失败的兜底路径会用到）
 static NSString *ss_img_path(NSString *url) {
     if (url.length == 0) return nil;
     const char *s = url.UTF8String;
@@ -2085,15 +2149,27 @@ static NSString *ss_img_path(NSString *url) {
     return [ss_img_dir() stringByAppendingPathComponent:[hex stringByAppendingString:@".img"]];
 }
 
+// 图片魔数 → 文件扩展名（写盘时用，顺便让 Filza 能预览）
+static NSString *ss_img_ext_for_data(NSData *d) {
+    if (d.length < 12) return @"img";
+    const unsigned char *b = (const unsigned char *)d.bytes;
+    if (b[0] == 0xFF && b[1] == 0xD8) return @"jpg";
+    if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return @"png";
+    if (b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46) return @"gif";
+    if (memcmp(b, "RIFF", 4) == 0 && memcmp(b + 8, "WEBP", 4) == 0) return @"webp";
+    if (memcmp(b + 4, "ftyp", 4) == 0) return @"heic";
+    if (b[0] == 0x42 && b[1] == 0x4D) return @"bmp";
+    return @"img";
+}
 
-// ---- 消息级索引（v1.45.0）----
-// 为什么要它：snap 消息本地只存 token、不存 URL，图片是拿 token 调 snapchat/url 现换地址，
-// 服务端 token 到期后换不出来 ⇒ Swift 侧直接渲染 ic_snap_pic_bg_expired ⇒ Boss 看到的空白。
-// 但 SDWebImage 换到的真实地址形如
+// ---- 消息级索引（v1.45.0 建立，v1.47.0 简化成文件名本身）----
+// snap 消息本地只存 token、不存 URL，图片是拿 token 调 snapchat/url 现换地址，
+// token 到期后换不出来 ⇒ Swift 侧渲染 ic_snap_pic_bg_expired ⇒ 老板看到的空白。
+// 但换到的真实地址形如
 //   https://china-chat-img.soulapp.cn/image/2026-12-01/<uuid>-<13位毫秒时间戳>.png
-// 而这个 13 位时间戳 ≈ msgId/100000（实测 msgId 179611393384040128 ↔ URL 1796113933882，差 42ms）。
-// 于是落盘时顺手用硬链接建一个 idx_<ts>.img 索引（同一 inode，不额外占空间），
-// 之后就能靠 msgId 反查本地图片，服务端到期也不影响。
+// 且该时间戳 ≈ msgId/100000（实测 msgId 179611393384040128 ↔ URL 1796113933882，差 42ms）。
+// v1.45.0 用「硬链接建 idx_<ts>.img」做索引；v1.47.0 直接把文件命名成 <ts>.<ext>：
+// 一份文件既是图片也是索引，目录里没有重复项，靠 msgId 反查时按文件名前缀匹配即可。
 static long long ss_ts_from_url(NSURL *url) {
     NSString *s = url.lastPathComponent;
     if (s.length == 0) return 0;
@@ -2131,35 +2207,29 @@ static BOOL ss_should_cache(NSURL *url, UIImage *img) {
     return NO;
 }
 
-static NSString *ss_idx_path_for_ts(long long ts) {
-    return [ss_img_dir() stringByAppendingPathComponent:
-            [NSString stringWithFormat:@"idx_%lld.img", ts]];
-}
-
-// 硬链接建索引：失败（已存在 / 不支持）都忽略，不影响主流程
-static void ss_img_index_link(NSString *path, NSURL *url) {
-    long long ts = ss_ts_from_url(url);
-    if (ts <= 0 || path.length == 0) return;
-    NSString *idx = ss_idx_path_for_ts(ts);
-    if ([[NSFileManager defaultManager] fileExistsAtPath:idx]) return;
-    if (link(path.fileSystemRepresentation, idx.fileSystemRepresentation) == 0) {
-        if (kVerboseLog) SSLogOnce(@"idx_link", @"[图索引] 建立 msg 索引 ts=%lld", ts);
+// 这个时间戳对应的本地图片（扩展名不定，扫前缀）
+static NSString *ss_img_path_for_ts(long long ts) {
+    if (ts <= 0) return nil;
+    NSString *dir = ss_img_dir();
+    NSString *prefix = [NSString stringWithFormat:@"%lld.", ts];
+    for (NSString *f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:NULL]) {
+        if ([f hasPrefix:prefix]) return [dir stringByAppendingPathComponent:f];
     }
+    return nil;
 }
 
-// 用 msgId 反查本地图片：msgId/100000 与 URL 时间戳比对，允许 3 秒误差
+// 用 msgId 反查本地图片：msgId/100000 与文件名时间戳比对，允许 3 秒误差
 static UIImage *ss_img_for_msgid(NSString *msgId) {
     if (msgId.length < 14) return nil;
     long long ts = msgId.longLongValue / 100000LL;
     if (ts <= 0) return nil;
     NSString *dir = ss_img_dir();
-    NSArray *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:NULL];
     long long bestDelta = -1;
     NSString *bestPath = nil;
-    for (NSString *f in files) {
-        if (![f hasPrefix:@"idx_"] || f.length < 12) continue;
-        NSString *num = [f substringWithRange:NSMakeRange(4, f.length - 8)];
-        long long t = num.longLongValue;
+    for (NSString *f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:NULL]) {
+        NSRange dot = [f rangeOfString:@"."];
+        if (dot.location != 13) continue;              // 必须是「13 位时间戳.扩展名」
+        long long t = [[f substringToIndex:13] longLongValue];
         if (t <= 0) continue;
         long long d = (t > ts) ? (t - ts) : (ts - t);
         if (d > 3000) continue;
@@ -2172,10 +2242,35 @@ static UIImage *ss_img_for_msgid(NSString *msgId) {
     return d.length ? [UIImage imageWithData:d] : nil;
 }
 
-// 轻量清理（v1.46.0 收紧）：每 60 次写检查一次，条目数（.img + idx_ 硬链接）超过 600 就删最旧的。
-// 原来每 300 次、上限 900：加了缓存过滤后一次会话最多二十来张，永远触发不到 ⇒ 历史垃圾清不掉，
-// 所以另外在启动时后台跑一次 ss_img_gc_now()（见 %ctor）。
-#define SS_IMG_CACHE_MAX 600
+// 一次性迁移（v1.47.0）：把老目录里能对上 msg 的图（idx_<ts>.img）搬到新目录、
+// 改名成 <ts>.<ext>；其余都是 v1.45 缓存没过滤时攒下的头像/图标垃圾（几 MB），
+// 连同老目录一起删掉。只动 Documents/ss_img_cache 这一个本插件自己建的目录。
+static void ss_img_migrate_legacy(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *old = ss_img_dir_legacy();
+    if (![fm fileExistsAtPath:old]) return;
+    NSString *dir = ss_img_dir();
+    NSUInteger moved = 0;
+    for (NSString *f in [fm contentsOfDirectoryAtPath:old error:NULL]) {
+        if (![f hasPrefix:@"idx_"] || f.length < 12) continue;      // idx_<13 位>.img
+        NSString *num = [f substringWithRange:NSMakeRange(4, f.length - 8)];
+        if (num.length != 13) continue;
+        NSString *src = [old stringByAppendingPathComponent:f];
+        NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:src];
+        NSData *head = fh ? [fh readDataOfLength:12] : nil;
+        [fh closeFile];
+        NSString *dst = [dir stringByAppendingPathComponent:
+                         [NSString stringWithFormat:@"%@.%@", num, ss_img_ext_for_data(head)]];
+        if ([fm fileExistsAtPath:dst]) continue;
+        if ([fm moveItemAtPath:src toPath:dst error:NULL]) moved++;
+    }
+    [fm removeItemAtPath:old error:NULL];
+    if (moved && kVerboseLog) SSLog(@"[图缓存] 迁移老缓存 %lu 张 -> Library/SoulSlim", (unsigned long)moved);
+}
+
+// 轻量清理（v1.47.0）：每 60 次写检查一次，文件数超过 400 就删最旧的。
+// 现在一张图只有一个文件（不再有 idx_ 硬链接），400 张 ≈ 老板几个月的闪照量。
+#define SS_IMG_CACHE_MAX 400
 static NSInteger gSSCacheWrites = 0;
 
 static void ss_img_gc_now(void) {
@@ -2228,26 +2323,52 @@ static id hook_sd_load_ctx(id self, SEL _cmd, NSURL *url, NSUInteger options,
             return;
         }
         if (image && path && ss_should_cache(url, image)) {
-            // v1.46.0：已经在本地就直接返回，不再重写（原来同一张头像每次回调都要重写一遍）
-            if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
-                ss_img_index_link(path, url);   // 老版本落盘的图没有索引，这里补齐
-            } else {
-                // data 可能为空（命中 SDWebImage 内存/磁盘缓存时只给 image）⇒ 用 UIImage 重新编码兜住
-                NSData *payload = (data.length > 0 && ss_data_is_image(data)) ? data : nil;
-                if (!payload) payload = UIImageJPEGRepresentation(image, 0.95);
-                if (payload.length > 0 && [payload writeToFile:path atomically:YES]) {
-                    ss_img_index_link(path, url);
-                    ss_img_gc();
-                    if (kVerboseLog) {
-                        SSLogOnce([@"img_cache_" stringByAppendingString:urlTag],
-                                  @"[图缓存] 落盘 %luB（%s）%@",
-                                  (unsigned long)payload.length,
-                                  (payload == data) ? "原始data" : "UIImage重编码", key);
+            // v1.47.0：有时间戳的图按 <ts>.<ext> 命名（文件名即索引，可在 Filza 直接预览）；
+            // 无时间戳的普通图仍按 md5 存（只有兜底路径会用到）。
+            NSData *payload = (data.length > 0 && ss_data_is_image(data)) ? data : nil;
+            long long ts = ss_ts_from_url(url);
+            NSString *dst = nil;
+            BOOL needWrite = YES;
+            if (ts > 0) {
+                NSString *exist = ss_img_path_for_ts(ts);
+                if (exist) {
+                    // 同一时刻的图已经存过：只有新数据明显更大才覆盖，
+                    // 防止列表里的 w_240 缩略图把原图顶掉（覆盖率 <20% 的差异直接忽略）
+                    NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:exist error:NULL];
+                    long long oldSize = [attr[NSFileSize] longLongValue];
+                    if (!(payload.length > 0 && oldSize * 5 < (long long)payload.length * 4)) {
+                        needWrite = NO;
+                    } else {
+                        [[NSFileManager defaultManager] removeItemAtPath:exist error:NULL];
                     }
+                }
+                if (needWrite) {
+                    if (!payload) payload = UIImageJPEGRepresentation(image, 0.95);
+                    dst = [ss_img_dir() stringByAppendingPathComponent:
+                           [NSString stringWithFormat:@"%lld.%@", ts, ss_img_ext_for_data(payload)]];
+                }
+            } else {
+                dst = path;
+                if ([[NSFileManager defaultManager] fileExistsAtPath:dst]) needWrite = NO;  // 已存过，不重写
+                if (needWrite && !payload) payload = UIImageJPEGRepresentation(image, 0.95);
+            }
+            if (needWrite && dst && payload.length > 0 && [payload writeToFile:dst atomically:YES]) {
+                ss_img_gc();
+                if (kVerboseLog) {
+                    SSLogOnce([@"img_cache_" stringByAppendingString:urlTag],
+                              @"[图缓存] 落盘 %luB（%s）%@",
+                              (unsigned long)payload.length,
+                              (payload == data) ? "原始data" : "UIImage重编码", key);
                 }
             }
         } else if (!image && path) {
             NSData *cached = [NSData dataWithContentsOfFile:path];
+            // v1.47.0：有 13 位时间戳的图存在 <ts>.<ext>，按时间戳再找一次
+            if (cached.length == 0) {
+                long long ts = ss_ts_from_url(url);
+                NSString *tp = ts > 0 ? ss_img_path_for_ts(ts) : nil;
+                if (tp) cached = [NSData dataWithContentsOfFile:tp];
+            }
             // 同一张图常带不同的 ?x-oss-process= 变换参数（尺寸/格式），缓存 key 会不同：
             // 主 key 没命中就退一步用「去掉 query」的 key，让不同尺寸共用同一份原图
             if (cached.length == 0) {
@@ -2421,9 +2542,11 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcSet        = SSFlag(@"aigc_set",     YES);
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
-        kVerboseLog     = SSFlag(@"log",          SS_LOG_DEFAULT);   // 诊断版默认开，正式版默认关；cfg 可覆盖
+#if SS_LOG_ON
+        kVerboseLog     = SSFlag(@"log",          SS_LOG_DEFAULT);   // 诊断版默认开；cfg 可覆盖。纯净版整段不编译
+#endif
 
-        SSLog(@"=== SoulSlim v1.46.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.47.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
@@ -2539,10 +2662,14 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(sdMgr, @"loadImageWithURL:options:context:progress:completed:",
                (IMP)&hook_sd_load_ctx, (IMP *)&orig_sd_load_ctx);
 
-        // 启动时后台清一次历史缓存：v1.46.0 加了写入过滤后正常写入很少，靠写计数触发不到清理，
-        // 老版本攒下的头像/图标垃圾要主动清一次（只动 Documents/ss_img_cache，绝不碰别的路径）
+        // 启动时后台跑一次缓存维护：① v1.47.0 把目录从 Documents/ss_img_cache 搬到
+        // Library/SoulSlim（只迁移能对上 msg 的图，老垃圾随老目录删除）；② 再按上限裁一次。
+        // 只动 Documents/ss_img_cache 与 Library/SoulSlim 这两个本插件自己建的目录。
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-            @autoreleasepool { ss_img_gc_now(); }
+            @autoreleasepool {
+                ss_img_migrate_legacy();
+                ss_img_gc_now();
+            }
         });
     }
 }
