@@ -1,6 +1,18 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.47.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.48.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.48.0：按真机日志收尾（查看器取图改精确 / 日志轮转 / 降噪）──
+//    ① 查看器取图 **不再靠时间戳近似猜**：点开时直接读 cell 上 imageView 的 sd_imageURL，
+//       拿到这张闪照的真实地址再取本地文件，精确到张；msgId/100000 的模糊匹配只留兜底
+//       （实测该偏差 42ms~11773ms 不稳，密集消息下可能把 A 图配给 B 消息）。
+//    ② 日志轮转：启动时读首行 banner，版本号对不上就清空 soulslim.log。
+//       上一份日志 543 行里 v1.46.0 占 400 行、v1.47.0 只剩 143 行，混在一起极易看串。
+//    ③ 降噪：topFunc/auto_keyboard/home_swipe 三条高频日志改 SSLogOnce（各上限 6 条），
+//       实测它们占了 543 行里的 153 行（28%）。
+//    ④ 缓存过滤再收紧：/admin/ 是运营位/UI 素材，即使 ≥400×400 也不存
+//       （实测一次会话白存 3 张 230~256KB 的活动图）。
+//    ⑤ 修掉落盘日志里的乱码：中文窄字符串（C 字面量）走 %s 会变成「ÂéüÂßã」，改英文标记。
 //
 //  ── v1.47.0：缓存改址 + 纯净版真正剥离日志（老板点名）──
 //    ① 缓存目录 Documents/ss_img_cache → **Library/SoulSlim**
@@ -657,6 +669,9 @@ static BOOL kBlockHomeSwipe = YES;   // 禁用单聊页「右滑进入对方空�
 //          日志实现整段（#if SS_LOG_ON）连编译都不编译 ⇒ 真正的"无日志版"，不是运行时开关。
 #define SS_LOG_ON (SS_LOG_DEFAULT != 0)
 
+// 版本号（v1.48.0 起集中在这里）：只用于启动 banner 与日志轮转判断
+#define SS_VER "1.48.0"
+
 #if SS_LOG_ON
 static BOOL kVerboseLog = SS_LOG_DEFAULT;   // 编译期默认；运行期 cfg log=1/0 可覆盖
 #else
@@ -698,6 +713,21 @@ static void SSLogChangeImpl(NSString *key, NSString *fmt, ...);
 #if SS_LOG_ON
 static NSString *SSLogPath(void) {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/soulslim.log"];
+}
+
+// 日志轮转（v1.48.0）：真机日志实测「换版本不清日志」会把好几版混在一个文件里
+// （上一次 543 行里 v1.46.0 占 400 行、v1.47.0 只剩 143 行，排查时极易看串）。
+// 这里在启动最早期读首行 banner：版本号对得上就继续追加（同一版本多次启停仍是完整现场），
+// 对不上说明是旧版本留下的，直接清空重来。只动本插件自己的 soulslim.log。
+static void ss_log_rotate(void) {
+    NSString *p = SSLogPath();
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:p];
+    if (!fh) return;
+    NSData *head = [fh readDataOfLength:128];
+    [fh closeFile];
+    NSString *first = head.length ? [[NSString alloc] initWithData:head encoding:NSUTF8StringEncoding] : nil;
+    if (first && [first containsString:[NSString stringWithFormat:@"v%s loaded", SS_VER]]) return;
+    [[NSFileManager defaultManager] removeItemAtPath:p error:NULL];
 }
 
 static void SSLogImpl(NSString *fmt, ...) {
@@ -1672,8 +1702,9 @@ static void SSDisableHomeSwipe(id vc) {
         NSInteger dir = ((NSInteger (*)(id, SEL))objc_msgSend)(g, @selector(direction));
         if (dir == 2 && g.enabled) { g.enabled = NO; n++; }
     }
-    if (n) SSLog(@"home_swipe: disabled %ld right-swipe recognizer(s) on %@",
-                 (long)n, NSStringFromClass([vc class]));
+    if (n) SSLogOnce(@"home_swipe",
+                     @"home_swipe: disabled %ld right-swipe recognizer(s) on %@",
+                     (long)n, NSStringFromClass([vc class]));
 }
 
 // ── 私聊打开自动弹键盘（v1.31.0 新增，v1.31.3 提速优化）──
@@ -1694,7 +1725,7 @@ static void SSPrivateChatAutoKeyboard(id self) {
         SEL sel = NSSelectorFromString(@"popupKeyBoard");
         IMP imp = [self methodForSelector:sel];
         if (imp) ((void (*)(id, SEL))imp)(self, sel);
-        SSLog(@"auto_keyboard: popupKeyBoard 已触发（幂等，已是首响应者则无副作用）");
+        SSLogOnce(@"auto_keyboard", @"auto_keyboard: popupKeyBoard 已触发（幂等，已是首响应者则无副作用）");
     } @catch (id e) {}
 }
 
@@ -1902,7 +1933,8 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
         }
         if (sTopFuncHC) {
             if (fabs(sTopFuncHC.constant) > 0.5) {
-                SSLog(@"topFunc: collapse height %.1f -> 0（仅置一次，不每轮重应用）", sTopFuncHC.constant);
+                SSLogOnce(@"topFunc_collapse",
+                          @"topFunc: collapse height %.1f -> 0（仅置一次，不每轮重应用）", sTopFuncHC.constant);
                 sTopFuncHC.constant = 0.0;
             }
         } else if (!sTopFuncBotShift && tv.superview && tv.frame.size.height > 0.5) {
@@ -2203,6 +2235,9 @@ static BOOL ss_should_cache(NSURL *url, UIImage *img) {
         [s containsString:@"/randomAvatar/"] ||
         [s containsString:@"/app-source-prod/"]) return NO;
     if (ss_ts_from_url(url) > 0) return YES;
+    // v1.48.0：/admin/ 是运营位/UI 素材（实测一次会话白存 3 张 230~256KB 的活动图），
+    // 不是聊天内容，即使尺寸够大也不存。聊天图走 china-chat-img…/image/ 路径且都带时间戳。
+    if ([s containsString:@"/admin/"]) return NO;
     if (img) {
         CGSize sz = img.size;
         if (sz.width >= 400.0 && sz.height >= 400.0) return YES;
@@ -2361,7 +2396,7 @@ static id hook_sd_load_ctx(id self, SEL _cmd, NSURL *url, NSUInteger options,
                     SSLogOnce([@"img_cache_" stringByAppendingString:urlTag],
                               @"[图缓存] 落盘 %luB（%s）%@",
                               (unsigned long)payload.length,
-                              (payload == data) ? "原始data" : "UIImage重编码", key);
+                              (payload == data) ? "raw" : "reenc", key);
                 }
             }
         } else if (!image && path) {
@@ -2493,11 +2528,55 @@ static void hook_snapcell_update(id self, SEL _cmd, id model) {
     if (model) objc_setAssociatedObject(self, kSSSnapModelKey, model, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+// ── 精确取图（v1.48.0）──
+// 原做法：msgId/100000 ≈ URL 里 13 位时间戳，容差 ±3000ms 去模糊匹配。
+// 真机日志实测这个偏差并不稳定（42ms / 1151ms 都出现过），消息密集时既可能漏、
+// 也可能把 A 图的文件配给 B 消息。cell 上的 imageView 此刻显示的就是这张闪照的真实地址，
+// 直接读 sd_imageURL 即可精确到张 —— 模糊匹配只留作兜底。
+static NSURL *ss_iv_remote_url(UIImageView *iv) {
+    SEL sel = NSSelectorFromString(@"sd_imageURL");
+    if (![iv respondsToSelector:sel]) return nil;
+    id u = ((id (*)(id, SEL))objc_msgSend)(iv, sel);
+    return [u isKindOfClass:[NSURL class]] ? u : nil;
+}
+
+static void ss_collect_img_ts(UIView *v, NSMutableArray<NSNumber *> *out, int depth) {
+    if (!v || depth > 4) return;
+    if ([v isKindOfClass:[UIImageView class]]) {
+        NSURL *u = ss_iv_remote_url((UIImageView *)v);
+        long long ts = u ? ss_ts_from_url(u) : 0;
+        if (ts > 0 && ![out containsObject:@(ts)]) [out addObject:@(ts)];
+    }
+    for (UIView *sub in v.subviews) ss_collect_img_ts(sub, out, depth + 1);
+}
+
+static UIImage *ss_img_for_cell(id cell, NSString *msgId) {
+    if (!cell) return nil;
+    NSMutableArray<NSNumber *> *cands = [NSMutableArray array];
+    ss_collect_img_ts((UIView *)cell, cands, 0);
+    if (cands.count == 0) return nil;
+    long long ref = (msgId.length >= 14) ? msgId.longLongValue / 100000LL : 0;
+    NSNumber *best = nil;
+    long long bestDelta = -1;
+    for (NSNumber *n in cands) {
+        NSString *p = ss_img_path_for_ts(n.longLongValue);
+        if (!p) continue;                                  // 本地还没存过
+        long long t = n.longLongValue;
+        long long d = (ref > 0) ? ((t > ref) ? (t - ref) : (ref - t)) : 0;
+        if (best && d >= bestDelta) continue;
+        best = n; bestDelta = d;
+    }
+    if (!best) return nil;
+    NSData *d = [NSData dataWithContentsOfFile:ss_img_path_for_ts(best.longLongValue)];
+    return d.length ? [UIImage imageWithData:d] : nil;
+}
+
 // tapCover 内部就是 `if (self.tapCoverImageBlock) blk();`，拦住它即可完全接管点击
 static void (*orig_snapcell_tapCover)(id, SEL);
 static void hook_snapcell_tapCover(id self, SEL _cmd) {
     NSString *mid = ss_cell_msgid(self);
-    UIImage *cached = mid ? ss_img_for_msgid(mid) : nil;
+    UIImage *cached = ss_img_for_cell(self, mid);          // ① 精确：cell 当前显示的地址
+    if (!cached && mid) cached = ss_img_for_msgid(mid);    // ② 兜底：msgId 近似匹配
     if (cached) {
         UIViewController *top = ss_top_vc();
         // v1.46.0：已经站在查看器上就不再叠一层（同一次点击可能被多个手势/回调重复触发）
@@ -2549,7 +2628,10 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kVerboseLog     = SSFlag(@"log",          SS_LOG_DEFAULT);   // 诊断版默认开；cfg 可覆盖。纯净版整段不编译
 #endif
 
-        SSLog(@"=== SoulSlim v1.47.0 loaded (pid=%d) ===", getpid());
+#if SS_LOG_ON
+        ss_log_rotate();   // 版本变了就清空旧日志（同一版本继续追加）
+#endif
+        SSLog(@"=== SoulSlim v%s loaded (pid=%d) ===", SS_VER, getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
