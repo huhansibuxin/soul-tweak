@@ -1,6 +1,13 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.49.1 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.49.2 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.49.2：按真机日志补三处 ──
+//    ① 带后缀的图片变体（...-<ts>_m50c70.png / _w430h2 / _4x3zd6 …）原来解析不出时间戳 ⇒ 永远不落盘，
+//       现在取「最后一段里的前 13 位数字」，变体也能存、也能被 msgId 反查；
+//    ② msgId 兜底容差 3000ms → 800ms（域名白名单已 100% 覆盖真闪照，3 秒太宽会误收广场图，
+//       缓存目录里已实证混进 2 张 china-img/avif 的广场图）；
+//    ③ 修底栏探针 BAR hit 的坐标换算（年久误报「被它挡住」，纯诊断日志）。
 //
 //  ── v1.49.1：缓存清理加总字节上限（150MB / 200 张，最旧先删）──
 //    实测私聊图平均 1MB/张，只按张数封顶会到 250MB，改为双上限。
@@ -683,7 +690,7 @@ static BOOL kBlockHomeSwipe = YES;   // 禁用单聊页「右滑进入对方空�
 #define SS_LOG_ON (SS_LOG_DEFAULT != 0)
 
 // 版本号（v1.48.0 起集中在这里）：只用于启动 banner 与日志轮转判断
-#define SS_VER "1.49.1"
+#define SS_VER "1.49.2"
 
 #if SS_LOG_ON
 static BOOL kVerboseLog = SS_LOG_DEFAULT;   // 编译期默认；运行期 cfg log=1/0 可覆盖
@@ -1492,7 +1499,11 @@ static void SSLogBarState(UIView *barV) {
 
     UIView *mine = SSRoleView(SSBtnRoleMine, barV);
     if (mine && mine.frame.size.width > 1.0) {
-        CGPoint c = [barV convertPoint:mine.center fromView:mine];
+        // v1.49.2：用 convertRect:toView: 统一换算（原来 convertPoint:fromView:mine 传的是自己，
+        // 角色视图都在 UITabBarButton 内部、坐标空间被中间层套过，算出来 x=705 直接超出 430 宽的底栏，
+        // 于是永远打印「被它挡住」。纯诊断日志，但一直误报会误导判断。）
+        CGRect r = [mine convertRect:mine.bounds toView:barV];
+        CGPoint c = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
         UIView *hit = [barV hitTest:c withEvent:nil];
         BOOL ok = (hit == mine || [hit isDescendantOfView:mine]);
         SSLog(@"BAR hit(自己中心 %.0f,%.0f) -> %@", c.x, c.y,
@@ -1500,7 +1511,8 @@ static void SSLogBarState(UIView *barV) {
     }
     UIView *chat = SSRoleView(SSBtnRoleChat, barV);
     if (chat && chat.frame.size.width > 1.0) {
-        CGPoint c = [barV convertPoint:chat.center fromView:chat];
+        CGRect r = [chat convertRect:chat.bounds toView:barV];
+        CGPoint c = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
         UIView *hit = [barV hitTest:c withEvent:nil];
         BOOL ok = (hit == chat || [hit isDescendantOfView:chat]);
         SSLog(@"BAR hit(聊天中心 %.0f,%.0f) -> %@", c.x, c.y,
@@ -2218,6 +2230,12 @@ static NSString *ss_img_ext_for_data(NSData *d) {
 // 且该时间戳 ≈ msgId/100000（实测 msgId 179611393384040128 ↔ URL 1796113933882，差 42ms）。
 // v1.45.0 用「硬链接建 idx_<ts>.img」做索引；v1.47.0 直接把文件命名成 <ts>.<ext>：
 // 一份文件既是图片也是索引，目录里没有重复项，靠 msgId 反查时按文件名前缀匹配即可。
+// v1.49.2：同一张闪照会请求多个处理变体，文件名后缀不同：
+//   ...-<uuid>-1796114664973.png          ← 原图
+//   ...-<uuid>-1796114664973_m50c70.png   ← 加了水印/裁剪标记的变体
+//   ...-<uuid>-1796115233537_w430h2.png
+// 旧实现要求「最后一段"-"之后正好 13 位数字」，带后缀的变体直接返回 0 ⇒ 那些变体永远不会落盘，
+// 万一某张图只请求了变体版本，查看器就没有本地图可用。现在改成「取最后一段里的前 13 位数字」。
 static long long ss_ts_from_url(NSURL *url) {
     NSString *s = url.lastPathComponent;
     if (s.length == 0) return 0;
@@ -2225,12 +2243,12 @@ static long long ss_ts_from_url(NSURL *url) {
     if (dot.location != NSNotFound) s = [s substringToIndex:dot.location];
     NSRange dash = [s rangeOfString:@"-" options:NSBackwardsSearch];
     if (dash.location != NSNotFound) s = [s substringFromIndex:dash.location + 1];
-    if (s.length != 13) return 0;
-    for (NSUInteger i = 0; i < s.length; i++) {
+    if (s.length < 13) return 0;
+    for (NSUInteger i = 0; i < 13; i++) {
         unichar c = [s characterAtIndex:i];
         if (c < '0' || c > '9') return 0;
     }
-    return s.longLongValue;
+    return [[s substringToIndex:13] longLongValue];
 }
 
 // ── 哪些图才值得落盘（v1.49.0 重写，老板点名：广场/社区里滑的图也在存，白占磁盘）──
@@ -2260,11 +2278,14 @@ static void ss_note_snap_msgid(NSString *msgId) {
 
 static BOOL ss_ts_near_snap(long long ts) {
     if (!gSSTsSet || ts <= 0) return NO;
+    // v1.49.2：容差 3000ms → 800ms。真闪照走域名白名单 100% 命中（历史日志 134 次落盘全在 chat-img），
+    // 这条只是「哪天换 CDN 域名」的保险；容差放 3 秒时，广场里滑到的图有可能刚好落在某张闪照前后 3 秒内被误存
+    // （缓存目录里已实证混进过 2 张 china-img/avif 的广场图）。收窄到 800ms，实测真图偏差 42ms，照样覆盖。
     @synchronized (gSSTsSet) {
         for (NSString *k in gSSTsSet) {
             long long v = k.longLongValue;
             long long d = (v > ts) ? (v - ts) : (ts - v);
-            if (d <= 3000) return YES;
+            if (d <= 800) return YES;
         }
     }
     return NO;
