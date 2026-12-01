@@ -71,10 +71,13 @@ jobs:
               ldid -S "$DYLIB"
               echo "after:"; otool -L "$DYLIB" | grep -i cydiasubstrate || true
               rm -f packages/*.deb
+              mkdir -p out
               dpkg-deb -b .theos/_ "packages/soulslim_$SUF.deb"
+              # 下一轮循环会 rm -rf packages，所以立刻拷到 out/ 存下来
+              cp -f "packages/soulslim_$SUF.deb" "out/soulslim_$SUF.deb"
               echo "=== deb contents ==="; dpkg-deb -c "packages/soulslim_$SUF.deb"
-              cp -f "$DYLIB" "SoulSlim-$SUF.dylib"
-              ls -l "packages/soulslim_$SUF.deb" "SoulSlim-$SUF.dylib"
+              cp -f "$DYLIB" "out/SoulSlim-$SUF.dylib"
+              ls -l "out/soulslim_$SUF.deb" "out/SoulSlim-$SUF.dylib"
             } 2>&1 | tee -a build.log
           done
 
@@ -90,13 +93,13 @@ jobs:
         with:
           name: SoulSlim-log-var
           path: |
-            packages/soulslim_log.deb
-            SoulSlim-log.dylib
+            out/soulslim_log.deb
+            out/SoulSlim-log.dylib
 
       - name: Upload nolog variant (deb + dylib)
         uses: actions/upload-artifact@v4
         with:
           name: SoulSlim-nolog-var
           path: |
-            packages/soulslim_nolog.deb
-            SoulSlim-nolog.dylib
+            out/soulslim_nolog.deb
+            out/SoulSlim-nolog.dylib
