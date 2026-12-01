@@ -1,6 +1,20 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.43.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.44.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.44.0：真正的销毁判据是 snapBurnState（v1.43.0 的定时器 hook 全部零命中）──
+//    真机日志（v1.43.0，68KB）实锤：`[销毁]` 一条都没有 ⇒ 5 秒倒计时 + 缩小动画
+//    根本不是 SOSnapMsgBurnTimer 驱动的，v1.43.0 的三处定时器 hook 全部打空。
+//    重新反汇编拿到真正的判据：
+//      -[SOGCMsgLayoutModel isSnapBurned]  机器码就是 `snapBurnState == 2`（cmp #2 / cset eq）
+//      ⇒ 整个 UI「显示成已焚毁 / 允不允许点开」只认这一个整数。
+//    老板观察到的两段式销毁正好对应两条写入口：
+//      ① 本地：-[SOGCViewController p_persistSnapBurnedState:] 把「已焚毁」写进本地库
+//         ⇒ 重启 App 也永久打不开（老板说的「本地也有销毁机制」）；
+//      ② 服务端：-[SOPCMessageSender sendSnapBurnRecallIMMessageWithMsgId:to:] 主动给服务端
+//         发「收回」⇒ 服务端销原图 ⇒ 十几分钟后 CDN 也没图（老板说的「联网也有销毁机制」）。
+//    本版三条同时掐：闸门恒 NO/0、本地持久化不转发、服务端收回指令不发。
+//    闸门一开，UI 就会正常走图片加载 ⇒ 本地缓存兜底才有机会生效（此前图是"不加载"，缓存无从介入）。
 //
 //  ── v1.43.0：掐掉「倒数 5 秒 → 缩小 → 真实销毁」的焚毁定时器 ──
 //    老板实测的关键行为：隐私图打开后倒数 5 秒，走完图会慢慢缩小然后真实销毁；
@@ -2147,6 +2161,80 @@ static void hook_recallScheduleV2(id self, SEL _cmd, id msgId, double delay, id 
     if (kVerboseLog) SSLogOnce(@"burn_recall", @"[销毁] 拦截 recall 排期 msg=%@ delay=%.2fs", msgId, delay);
 }
 
+// ---- ⑥ 焚毁状态闸门（v1.44.0，真机日志定位到的真正判据）----
+// v1.43.0 的三处定时器 hook 命中数为 0（日志里连一条「销毁」都没有），说明 5 秒倒计时 +
+// 缩小动画根本不是 SOSnapMsgBurnTimer 驱动的。重新反汇编后拿到实锤：
+//   -[SOGCMsgLayoutModel isSnapBurned] 的机器码就是 `snapBurnState == 2`（cmp x0,#2 / cset eq）
+//   ⇒ 整个 UI「要不要显示成已焚毁 / 允不允许打开」的唯一客户端判据是 snapBurnState 这个整数。
+// 于是销毁链路有三条，必须同时掐：
+//   ① 状态闸门：isSnapBurned 恒 NO、snapBurnState 恒 0、（setSnapBurnState: 写入 2 一律改成 0）
+//      ⇒ UI 永远不会把这条消息当成已焚毁，点开照常走图片加载，本地缓存才有机会兜住；
+//   ② 本地落盘：-[SOGCViewController p_persistSnapBurnedState:] 会把「已焚毁」写进本地库，
+//      这就是老板说的「本地也有销毁机制」——写进去之后重启 App 也永远打不开，必须拦死；
+//   ③ 服务端销毁：-[SOPCMessageSender sendSnapBurnRecallIMMessageWithMsgId:to:] 是客户端主动
+//      发「收回」消息给服务端，服务端收到后销毁原图（所以过了十几分钟连 CDN 都没图了）；
+//      p_scheduleSnapBurnRecallIfNeeded / p_applySnapBurnUpdateForRecallMessageOnMainThread
+//      则是本地排期与应用收回。三条全部不转发 ⇒ 服务端收不到销毁指令，图一直有效。
+static BOOL (*orig_gc_isSnapBurned)(id, SEL);
+static BOOL hook_gc_isSnapBurned(id self, SEL _cmd) {
+    if (kVerboseLog) {
+        BOOL raw = orig_gc_isSnapBurned ? orig_gc_isSnapBurned(self, _cmd) : NO;
+        if (raw) SSLogChange(@"burn_gate", @"[销毁] isSnapBurned 原值=YES -> NO");
+    }
+    return NO;
+}
+
+static NSInteger (*orig_gc_snapBurnState)(id, SEL);
+static NSInteger hook_gc_snapBurnState(id self, SEL _cmd) {
+    NSInteger raw = orig_gc_snapBurnState ? orig_gc_snapBurnState(self, _cmd) : 0;
+    if (kVerboseLog && raw != 0) {
+        SSLogChange(@"burn_state",
+                    [NSString stringWithFormat:@"[销毁] snapBurnState 原值=%ld -> 0", (long)raw]);
+    }
+    return 0;
+}
+
+static void (*orig_gc_setSnapBurnState)(id, SEL, NSInteger);
+static void hook_gc_setSnapBurnState(id self, SEL _cmd, NSInteger v) {
+    if (kVerboseLog && v != 0) {
+        SSLogChange(@"burn_set",
+                    [NSString stringWithFormat:@"[销毁] 拦截 setSnapBurnState:=%ld -> 0", (long)v]);
+    }
+    if (orig_gc_setSnapBurnState) orig_gc_setSnapBurnState(self, _cmd, 0);
+}
+
+static void (*orig_gc_persistBurned)(id, SEL, id);
+static void hook_gc_persistBurned(id self, SEL _cmd, id state) {
+    if (kVerboseLog) SSLogOnce(@"burn_persist", @"[销毁] 拦截本地持久化「已焚毁」state=%@", state);
+    // 故意不转发：一旦写进本地库，重启后这张图永久打不开
+}
+
+static void (*orig_sendSnapRecall)(id, SEL, id, id);
+static void hook_sendSnapRecall(id self, SEL _cmd, id msgId, id to) {
+    if (kVerboseLog) {
+        SSLogChange(@"burn_sendrecall",
+                    [NSString stringWithFormat:@"[销毁] 拦截发送焚毁收回 msg=%@ -> 服务端不会销毁", msgId]);
+    }
+    // 故意不转发：不告诉服务端「我要收回」，服务端就不会删原图
+}
+
+static void (*orig_schedSnapRecall)(id, SEL, id, double, id);
+static void hook_schedSnapRecall(id self, SEL _cmd, id msgId, double delay, id reason) {
+    if (kVerboseLog) {
+        SSLogOnce(@"burn_schedrecall", @"[销毁] 拦截焚毁收回排期 msg=%@ delay=%.2fs", msgId, delay);
+    }
+}
+
+static void (*orig_applyRecall)(id, SEL, id);
+static void hook_applyRecall(id self, SEL _cmd, id msg) {
+    if (kVerboseLog) SSLogOnce(@"burn_applyrecall", @"[销毁] 拦截本地应用「收回/焚毁」");
+}
+
+static void (*orig_gcHandleGroupBurned)(id, SEL, id);
+static void hook_gcHandleGroupBurned(id self, SEL _cmd, id m) {
+    if (kVerboseLog) SSLogOnce(@"burn_grp", @"[销毁] 拦截群聊焚毁处理");
+}
+
 #pragma mark - 装载
 
 static Class SSClass(NSString *name) {
@@ -2181,7 +2269,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          SS_LOG_DEFAULT);   // 诊断版默认开，正式版默认关；cfg 可覆盖
 
-        SSLog(@"=== SoulSlim v1.43.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.44.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
@@ -2289,6 +2377,29 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(burnCalc, @"calculateFinalDelayWithBaseDelay:msgId:scene:", (IMP)&hook_calcFinalDelay, (IMP *)&orig_calcFinalDelay);
         SSHook(SSClass(@"SOPCSnapBurnRecallScheduler"),
                @"scheduleWithMsgId:delay:reason:completion:", (IMP)&hook_recallScheduleV2, (IMP *)&orig_recallScheduleV2);
+
+        // ⑥ 焚毁状态闸门（v1.44.0）：isSnapBurned 是 snapBurnState==2，这才是 UI 唯一判据
+        Class layoutModel = SSClass(@"SOGCMsgLayoutModel");
+        SSHook(layoutModel, @"isSnapBurned",   (IMP)&hook_gc_isSnapBurned,   (IMP *)&orig_gc_isSnapBurned);
+        SSHook(layoutModel, @"snapBurnState",  (IMP)&hook_gc_snapBurnState,  (IMP *)&orig_gc_snapBurnState);
+        SSHook(layoutModel, @"setSnapBurnState:", (IMP)&hook_gc_setSnapBurnState, (IMP *)&orig_gc_setSnapBurnState);
+
+        // ⑥-b 本地落盘：写进本地库之后重启也永久打不开，必须拦死
+        SSHook(SSClass(@"SOGCViewController"), @"p_persistSnapBurnedState:",
+               (IMP)&hook_gc_persistBurned, (IMP *)&orig_gc_persistBurned);
+
+        // ⑥-c 服务端销毁：客户端主动发「收回」给服务端 ⇒ 服务端删原图（十几分钟后 CDN 也没了）
+        SSHook(SSClass(@"SOPCMessageSender"), @"sendSnapBurnRecallIMMessageWithMsgId:to:",
+               (IMP)&hook_sendSnapRecall, (IMP *)&orig_sendSnapRecall);
+        Class pcIM = SSClass(@"SOPrivateChatIMManager");
+        SSHook(pcIM, @"p_scheduleSnapBurnRecallIfNeededWithMsgId:delaySeconds:reason:",
+               (IMP)&hook_schedSnapRecall, (IMP *)&orig_schedSnapRecall);
+        SSHook(pcIM, @"p_applySnapBurnUpdateForRecallMessageOnMainThread:",
+               (IMP)&hook_applyRecall, (IMP *)&orig_applyRecall);
+
+        // ⑥-d 群聊：同样的焚毁回调
+        SSHook(SSClass(@"SOGCViewController"), @"handleGroupSnapMsgBurned:",
+               (IMP)&hook_gcHandleGroupBurned, (IMP *)&orig_gcHandleGroupBurned);
 
         // ④ 图片本地缓存：SDWebImage 下载成功即落盘，加载失败从本地兜底（应对服务端阅后销毁）
         Class sdMgr = SSClass(@"SDWebImageManager");
