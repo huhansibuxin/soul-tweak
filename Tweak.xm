@@ -2,6 +2,9 @@
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
 //  v1.49.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
 //
+//  ── v1.49.1：缓存清理加总字节上限（150MB / 200 张，最旧先删）──
+//    实测私聊图平均 1MB/张，只按张数封顶会到 250MB，改为双上限。
+//
 //  ── v1.49.0：缓存只认「好友私聊图」，广场/社区的图不再落盘（老板点名）──
 //    之前判据是「文件名带 13 位毫秒时间戳就存」，结果广场里滑到的图也全被存下来了。
 //    区分依据（从 App 二进制里挖出来的，不是猜）：**私聊图片走专用域名 china-chat-img.soulapp.cn**
@@ -680,7 +683,7 @@ static BOOL kBlockHomeSwipe = YES;   // 禁用单聊页「右滑进入对方空�
 #define SS_LOG_ON (SS_LOG_DEFAULT != 0)
 
 // 版本号（v1.48.0 起集中在这里）：只用于启动 banner 与日志轮转判断
-#define SS_VER "1.49.0"
+#define SS_VER "1.49.1"
 
 #if SS_LOG_ON
 static BOOL kVerboseLog = SS_LOG_DEFAULT;   // 编译期默认；运行期 cfg log=1/0 可覆盖
@@ -2350,11 +2353,14 @@ static void ss_img_migrate_legacy(void) {
     if (moved && kVerboseLog) SSLog(@"[图缓存] 迁移老缓存 %lu 张 -> Library/SoulSlim", (unsigned long)moved);
 }
 
-// 轻量清理（v1.47.0 建立，v1.49.0 收紧）：每 60 次写检查一次，文件数超过上限就删最旧的。
-// v1.49.0 起只缓存私聊闪照，写入量本来就小，250 张 ≈ 几百兆内，超过再淘汰最旧的。
+// 轻量清理（v1.47.0 建立，v1.49.1 加字节上限）：每 30 次写检查一次 + 每次启动后台跑一次。
+// v1.49.x 起只缓存私聊闪照，写入量本来就小，但**单张很大**（实测 9 张 = 9.16MB，平均 1MB），
+// 光按张数封顶（原来 250 张 ≈ 250MB）还是太占磁盘，所以改成「张数 + 总字节」双上限，
+// 超了就从最旧的开始删，直到两个条件都满足。
 // 另外顺手清掉「不是 <13 位时间戳>.<ext> 命名」的文件：v1.45~v1.48 用 md5 命名存过一批，
-// 现在只按时间戳取图，那些 md5 文件永远不会再被读到，纯垃圾（实测残留 3 个共 723KB）。
-#define SS_IMG_CACHE_MAX 250
+// 现在只按时间戳取图，那些 md5 文件永远不会再被读到，纯垃圾（实测残留 5 个共 0.71MB）。
+#define SS_IMG_CACHE_MAX_FILES 200
+#define SS_IMG_CACHE_MAX_BYTES (150LL * 1024 * 1024)   // 150MB
 static NSInteger gSSCacheWrites = 0;
 
 static BOOL ss_is_ts_filename(NSString *f) {
@@ -2386,19 +2392,31 @@ static void ss_img_gc_now(void) {
             continue;
         }
         NSDictionary *a = [fm attributesOfItemAtPath:p error:NULL];
-        [infos addObject:@{@"p": p, @"d": a[NSFileModificationDate] ?: [NSDate date]}];
+        [infos addObject:@{@"p": p,
+                           @"d": a[NSFileModificationDate] ?: [NSDate date],
+                           @"s": a[NSFileSize] ?: @0}];
     }
-    if (infos.count <= SS_IMG_CACHE_MAX) return;
+    // 先算总量，两个上限都没超就直接返回（绝大多数情况）
+    unsigned long long total = 0;
+    for (NSDictionary *m in infos) total += [m[@"s"] unsignedLongLongValue];
+    if (infos.count <= SS_IMG_CACHE_MAX_FILES && total <= (unsigned long long)SS_IMG_CACHE_MAX_BYTES) return;
+
     [infos sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [a[@"d"] compare:b[@"d"]];
     }];
-    NSUInteger drop = infos.count - SS_IMG_CACHE_MAX;
-    for (NSUInteger i = 0; i < drop; i++) [fm removeItemAtPath:infos[i][@"p"] error:NULL];
-    if (kVerboseLog) SSLog(@"[图缓存] 清理 %lu 条，剩 %d", (unsigned long)drop, SS_IMG_CACHE_MAX);
+    NSUInteger n = infos.count;
+    NSUInteger i = 0;
+    while (i < n && (n - i > SS_IMG_CACHE_MAX_FILES || total > (unsigned long long)SS_IMG_CACHE_MAX_BYTES)) {
+        [fm removeItemAtPath:infos[i][@"p"] error:NULL];
+        total -= [infos[i][@"s"] unsignedLongLongValue];
+        i++;
+    }
+    if (kVerboseLog) SSLog(@"[图缓存] 清理 %lu 条，剩 %lu 条 / %.1fMB",
+                           (unsigned long)i, (unsigned long)(n - i), total / 1048576.0);
 }
 
 static void ss_img_gc(void) {
-    if (++gSSCacheWrites % 60 != 0) return;
+    if (++gSSCacheWrites % 30 != 0) return;
     ss_img_gc_now();
 }
 
