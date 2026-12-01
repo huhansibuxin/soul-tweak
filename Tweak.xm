@@ -1,6 +1,18 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.41.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.42.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.42.0：缓存层去噪（v1.41.0 已实测生效）──
+//    真机日志（v1.41.0，39KB）：
+//      cap_secure ×17 全部「放行 secure」⇒ 截图正常（老板已确认能截出来）；
+//      pp_finish ×6 全部跳过（6 个不同 msgId）⇒ 销毁回执拦截成功；
+//      img_restore ×15 ⇒ 服务端确实已无图，本地兜底把图救了回来。
+//    但暴露三个瑕疵，本版修掉：
+//      ① img_cached 24 条全是 file:// 的 tab_*.json —— SDWebImage 也管 App 内置 Lottie 动画，
+//         没过滤本地资源，白占磁盘还吃光了 SSLogOnce 额度 ⇒ 只处理 http/https；
+//      ② img_miss 把 SDWebImage 的「Operation cancelled」（列表复用取消）当失败 ⇒ 排除；
+//      ③ 命中 SDWebImage 内存/磁盘缓存时只给 image、data 为 nil，老逻辑不落盘 ⇒
+//         改为用 UIImageJPEGRepresentation 重编码兜住，并只接受图片魔数的 data。
 //
 //  ── v1.41.0：截图仍黑屏的真正原因 + 阅后销毁兜底 ──
 //    · 日志 cap_secure ×6 全是 `bounds={{0,0},{0,0}} -> 保持`：v1.40.0 在 setSecureTextEntry:
@@ -1947,6 +1959,35 @@ static void hook_tf_setText(id self, SEL _cmd, NSString *text) {
 //   · SDWebImage 下载成功 ⇒ 按 URL 的 md5 落盘到 Documents/ss_img_cache/<md5>.img；
 //   · 之后任何一次加载失败/无图 ⇒ 从本地取回并照常回调 ⇒ 老图也能反复查看 + 截图。
 // 对已销毁的历史图无效（那时还没有缓存），从本版起看过的图才保得住。
+// 只处理网络图片：file:// 是 App 自带资源（tab 动画 json 也走 SDWebImage），
+// v1.41.0 没过滤，把 bundle 里的 .json 全存进了缓存目录（真机日志 img_cached 24 条全是 tab_*.json）。
+static BOOL ss_is_net_url(NSURL *url) {
+    if (!url || url.isFileURL) return NO;
+    NSString *sch = url.scheme.lowercaseString;
+    return [sch isEqualToString:@"http"] || [sch isEqualToString:@"https"];
+}
+
+// 图片魔数校验，避免把 json / html 错误页当图片存下来
+static BOOL ss_data_is_image(NSData *d) {
+    if (d.length < 12) return NO;
+    const unsigned char *b = (const unsigned char *)d.bytes;
+    if (b[0] == 0xFF && b[1] == 0xD8) return YES;                                    // JPEG
+    if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return YES;    // PNG
+    if (b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46) return YES;                    // GIF
+    if (memcmp(b, "RIFF", 4) == 0 && memcmp(b + 8, "WEBP", 4) == 0) return YES;      // WebP
+    if (memcmp(b + 4, "ftyp", 4) == 0) return YES;                                   // HEIC/HEIF
+    if (b[0] == 0x42 && b[1] == 0x4D) return YES;                                    // BMP
+    return NO;
+}
+
+// SDWebImage 的「取消」不是失败：列表复用/滑动会大量取消，v1.41.0 把它记成 img_miss 是误报
+static BOOL ss_is_cancel_error(NSError *e) {
+    if (!e) return NO;
+    if ([e.domain containsString:@"SDWebImage"]) return (e.code == 2002);  // SDWebImageErrorCancelled
+    NSString *d = e.localizedDescription.lowercaseString ?: @"";
+    return [d containsString:@"cancel"];
+}
+
 static NSString *ss_img_dir(void) {
     static NSString *dir = nil;
     if (!dir) {
@@ -1975,13 +2016,19 @@ static void ss_img_gc(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *dir = ss_img_dir();
     NSArray *files = [fm contentsOfDirectoryAtPath:dir error:NULL];
-    if (files.count <= 900) return;
     NSMutableArray *infos = [NSMutableArray arrayWithCapacity:files.count];
     for (NSString *f in files) {
         NSString *p = [dir stringByAppendingPathComponent:f];
+        NSData *head = [[NSData alloc] initWithContentsOfFile:p options:0
+                                                        range:NSMakeRange(0, 12) error:NULL];
+        if (head && !ss_data_is_image(head)) {   // v1.41.0 误存的 tab json 等，顺手清掉
+            [fm removeItemAtPath:p error:NULL];
+            continue;
+        }
         NSDictionary *a = [fm attributesOfItemAtPath:p error:NULL];
         [infos addObject:@{@"p": p, @"d": a[NSFileModificationDate] ?: [NSDate date]}];
     }
+    if (infos.count <= 900) return;
     [infos sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [a[@"d"] compare:b[@"d"]];
     }];
@@ -1994,37 +2041,60 @@ typedef void (^SSSDCompletion)(UIImage *, NSData *, NSError *, NSInteger, BOOL, 
 static id (*orig_sd_load_ctx)(id, SEL, NSURL *, NSUInteger, id, id, id);
 static id hook_sd_load_ctx(id self, SEL _cmd, NSURL *url, NSUInteger options,
                            id context, id progress, SSSDCompletion completed) {
+    // 本地资源直接透传，不做任何缓存/日志（否则 tab 动画 json 会把日志额度吃光）
+    if (!ss_is_net_url(url) || !orig_sd_load_ctx) {
+        return orig_sd_load_ctx ? orig_sd_load_ctx(self, _cmd, url, options, context, progress, completed)
+                                : (completed ? (completed(nil, nil, nil, 0, YES, url), nil) : nil);
+    }
     NSString *key = url.absoluteString;
     NSString *path = ss_img_path(key);
+    NSString *urlTag = key.length > 80 ? [key substringToIndex:80] : key;  // 日志去重用（每个 URL 一条）
     SSSDCompletion done = ^(UIImage *image, NSData *data, NSError *error,
                             NSInteger cacheType, BOOL finished, NSURL *imageURL) {
-        if (image && data.length > 0 && finished && path) {
-            if ([data writeToFile:path atomically:YES]) {
+        if (!finished) {   // 进度回调，原样透传
+            if (completed) completed(image, data, error, cacheType, finished, imageURL);
+            return;
+        }
+        if (image && path) {
+            // data 可能为空（命中 SDWebImage 内存/磁盘缓存时只给 image）⇒ 用 UIImage 重新编码兜住
+            NSData *payload = (data.length > 0 && ss_data_is_image(data)) ? data : nil;
+            if (!payload) payload = UIImageJPEGRepresentation(image, 0.95);
+            if (payload.length > 0 && [payload writeToFile:path atomically:YES]) {
                 ss_img_gc();
-                if (kVerboseLog) SSLogOnce(@"img_cached", @"[图缓存] 落盘 %luB %@",
-                                           (unsigned long)data.length, key);
-            }
-        } else if (!image && finished && path) {
-            NSData *cached = [NSData dataWithContentsOfFile:path];
-            if (cached.length > 0) {
-                UIImage *img = [UIImage imageWithData:cached];
-                if (img) {
-                    image = img; data = cached; error = nil; finished = YES;
-                    if (kVerboseLog) SSLogOnce(@"img_restore", @"[图缓存] 服务端已无图，本地兜底 %@", key);
+                if (kVerboseLog) {
+                    SSLogOnce([@"img_cache_" stringByAppendingString:urlTag],
+                              @"[图缓存] 落盘 %luB（%s）%@",
+                              (unsigned long)payload.length,
+                              (payload == data) ? "原始data" : "UIImage重编码", key);
                 }
-            } else if (kVerboseLog) {
-                NSString *shortKey = key.length > 60 ? [key substringToIndex:60] : key;
-                SSLogChange([@"img_miss_" stringByAppendingString:shortKey],
-                            [NSString stringWithFormat:@"[图缓存] 加载失败且无本地副本 err=%@ %@",
-                             error.localizedDescription ?: @"(nil)", key]);
+            }
+        } else if (!image && path) {
+            NSData *cached = [NSData dataWithContentsOfFile:path];
+            // 同一张图常带不同的 ?x-oss-process= 变换参数（尺寸/格式），缓存 key 会不同：
+            // 主 key 没命中就退一步用「去掉 query」的 key，让不同尺寸共用同一份原图
+            if (cached.length == 0) {
+                NSRange q = [key rangeOfString:@"?"];
+                if (q.location != NSNotFound) {
+                    NSString *alt = ss_img_path([key substringToIndex:q.location]);
+                    if (alt) cached = [NSData dataWithContentsOfFile:alt];
+                }
+            }
+            UIImage *img = cached.length ? [UIImage imageWithData:cached] : nil;
+            if (img) {
+                image = img; data = cached; error = nil;
+                if (kVerboseLog) {
+                    SSLogOnce([@"img_restore_" stringByAppendingString:urlTag],
+                              @"[图缓存] 服务端已无图，本地兜底成功 %luB %@",
+                              (unsigned long)cached.length, key);
+                }
+            } else if (!ss_is_cancel_error(error) && kVerboseLog) {
+                SSLogOnce([@"img_realmiss_" stringByAppendingString:urlTag],
+                          @"[图缓存] 真失败且无本地副本 err=%@ %@",
+                          error.localizedDescription ?: @"(nil)", key);
             }
         }
         if (completed) completed(image, data, error, cacheType, finished, imageURL);
     };
-    if (!orig_sd_load_ctx) {
-        if (completed) completed(nil, nil, nil, 0, YES, url);
-        return nil;
-    }
     return orig_sd_load_ctx(self, _cmd, url, options, context, progress, done);
 }
 
@@ -2062,7 +2132,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          SS_LOG_DEFAULT);   // 诊断版默认开，正式版默认关；cfg 可覆盖
 
-        SSLog(@"=== SoulSlim v1.41.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.42.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
