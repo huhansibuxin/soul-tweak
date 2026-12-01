@@ -1,6 +1,16 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.34.2 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.35.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.35.0：隐私保护图片/闪照 → 普通图片（可随意查看/保存/截图）──
+//    · 需求：对方发来的「隐私保护图片」（禁截图、禁下载、只能看一次/阅后即焚）改成正常图片。
+//    · 反汇编定位：SOSnapInfoModel / SOPhotoPrivacyProtectConfig（getter 全为纯 ivar）
+//      + SOSnapMsgBurnTimer / SOPCSnapBurnRecallScheduler（阅后即焚/召回调度）
+//      + SOPrivateChatIMManager finish_view（服务端「查看完成」后销毁）+ 截图审计/上报。
+//    · 做法：隐私标志 getter 固定返回「不隐私/不限次」，焚毁/召回调度 no-op，
+//      finish_view 与截图审计 no-op，相册隐私入口不展示。
+//    · 构建：同一份代码出两个 rootless 包 —— 诊断版（-DSS_LOG_DEFAULT=1，默认开日志）
+//      与正式版（-DSS_LOG_DEFAULT=0，零日志 IO）。
 //
 //  ── v1.34.2：删除未成年拦截轨迹日志（正式版，此后零写盘）──
 //    · 背景：v1.34.1 的常开拦截轨迹已实测确证防护生效——私聊页 showTeenagerModeAlert /
@@ -473,7 +483,10 @@ static BOOL kRelayoutTabBar = YES;
 static BOOL kDefaultToChat  = YES;   // 默认落聊天页（启动期改写 App 的 tab 选择）
 static BOOL kChatReload     = YES;   // 聊天列表页出现后补数据重载（多次重试）
 static BOOL kBlockHomeSwipe = YES;   // 禁用单聊页「右滑进入对方空间」
-static BOOL kVerboseLog     = NO;   // ⚡ 默认关闭：干净版零日志 IO 开销；排查时在 soulslim.cfg 写 log=1
+#ifndef SS_LOG_DEFAULT
+#define SS_LOG_DEFAULT 0   // 0=剥离日志（正式版）  1=默认开日志（诊断版，CI 传 -DSS_LOG_DEFAULT=1）
+#endif
+static BOOL kVerboseLog     = SS_LOG_DEFAULT;   // 编译期默认（0=剥离 / 1=诊断）；运行期 cfg log=1/0 可覆盖
 
 // aigc 子开关（v1.7.0 起的细分，已证与聊天记录无关）
 static BOOL kAigcGet        = YES;
@@ -1697,6 +1710,121 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
     }
 }
 
+#pragma mark - 隐私图片解除（v1.35.0：隐私保护图/闪照 → 普通图片）
+
+// 需求（老板）：对方发来的「隐私保护图片」（禁截图、禁下载、只能看一次/阅后即焚）
+// 改成普通图片 —— 可反复查看、可保存下载、可截图。
+// 静态分析实锤（Soul_New 反汇编）：
+//   · SOSnapInfoModel                       单条闪照消息元数据；getter 全是纯 ivar 读取
+//                                           （privacyProtect=+8, banScreenshotAndSave=+9,
+//                                             limitViewTimes=+0x40, privacyRemainCount=+0x48）
+//   · SOPhotoPrivacyProtectConfig           隐私配置；getter 全是纯 ivar
+//                                           （privacyProtect=+8, banScreenshotAndSave=+9,
+//                                             limitViewTimesEnabled=+0xa, limitViewTimes=+0x10）
+//   · SOSnapMsgBurnTimer                    阅后即焚定时器（cancel+schedule 结构）
+//   · SOPCSnapBurnRecallScheduler           召回调度器（同上）
+//   · SOPrivateChatIMManager                _handleIMPushMsg_privacy_protect_finish_view:msgId:
+//                                           服务端下发「查看完成」后由客户端销毁
+//   · SOPrivateChatViewController           setupScreenshotAuditManager（截图审计装配）
+// 做法：getter 固定返回「不隐私/不限制」；焚毁与召回调度 no-op；finish_view 与截图审计 no-op。
+// 局限：纯客户端只能解除客户端侧限制；若服务端对图片 URL 用一次性 token，二次加载仍可能被拒。
+
+// ---- 1) Snap 消息元数据 ----
+static BOOL (*orig_sim_privacyProtect)(id, SEL);
+static BOOL hook_sim_privacyProtect(id self, SEL _cmd) {
+    SSLogOnce(@"pp_sim_protect", @"[隐私图] SOSnapInfoModel.privacyProtect -> NO");
+    return NO;
+}
+static BOOL (*orig_sim_banSS)(id, SEL);
+static BOOL hook_sim_banSS(id self, SEL _cmd) {
+    SSLogOnce(@"pp_sim_ban", @"[隐私图] SOSnapInfoModel.banScreenshotAndSave -> NO");
+    return NO;
+}
+static NSInteger (*orig_sim_limit)(id, SEL);
+static NSInteger hook_sim_limit(id self, SEL _cmd) {
+    SSLogOnce(@"pp_sim_limit", @"[隐私图] SOSnapInfoModel.limitViewTimes -> 0");
+    return 0;
+}
+static NSInteger (*orig_sim_remain)(id, SEL);
+static NSInteger hook_sim_remain(id self, SEL _cmd) {
+    SSLogOnce(@"pp_sim_remain", @"[隐私图] SOSnapInfoModel.privacyRemainCount -> 9999");
+    return 9999;
+}
+
+// ---- 2) 隐私配置 ----
+static BOOL (*orig_ppc_protect)(id, SEL);
+static BOOL hook_ppc_protect(id self, SEL _cmd) {
+    SSLogOnce(@"pp_cfg_protect", @"[隐私图] SOPhotoPrivacyProtectConfig.privacyProtect -> NO");
+    return NO;
+}
+static BOOL (*orig_ppc_banSS)(id, SEL);
+static BOOL hook_ppc_banSS(id self, SEL _cmd) {
+    SSLogOnce(@"pp_cfg_ban", @"[隐私图] SOPhotoPrivacyProtectConfig.banScreenshotAndSave -> NO");
+    return NO;
+}
+static NSInteger (*orig_ppc_limit)(id, SEL);
+static NSInteger hook_ppc_limit(id self, SEL _cmd) {
+    SSLogOnce(@"pp_cfg_limit", @"[隐私图] SOPhotoPrivacyProtectConfig.limitViewTimes -> 0");
+    return 0;
+}
+static BOOL (*orig_ppc_limitEnabled)(id, SEL);
+static BOOL hook_ppc_limitEnabled(id self, SEL _cmd) {
+    SSLogOnce(@"pp_cfg_limitEn", @"[隐私图] SOPhotoPrivacyProtectConfig.limitViewTimesEnabled -> NO");
+    return NO;
+}
+static BOOL (*orig_ppc_useMode)(id, SEL);
+static BOOL hook_ppc_useMode(id self, SEL _cmd) {
+    SSLogOnce(@"pp_cfg_useMode", @"[隐私图] SOPhotoPrivacyProtectConfig.shouldUsePrivacyMode -> NO");
+    return NO;
+}
+
+// ---- 3) 阅后即焚 / 召回调度（不排定时器 ⇒ 图不销毁） ----
+static void (*orig_burn_schedule)(id, SEL, id, double, id);
+static void hook_burn_schedule(id self, SEL _cmd, id msgId, double delay, id block) {
+    SSLogOnce(@"pp_burn_sched", @"[隐私图] 跳过焚毁定时 msg=%@ delay=%.1f", msgId, delay);
+}
+static double (*orig_burn_delay)(id, SEL, double, id, id);
+static double hook_burn_delay(id self, SEL _cmd, double base, id msgId, id scene) {
+    SSLogOnce(@"pp_burn_delay", @"[隐私图] burnDelay 改为 1 年 msg=%@", msgId);
+    return 86400.0 * 365.0;
+}
+static void (*orig_recall_schedule)(id, SEL, id, double, id, id);
+static void hook_recall_schedule(id self, SEL _cmd, id msgId, double delay, id reason, id completion) {
+    SSLogOnce(@"pp_recall_sched", @"[隐私图] 跳过召回调度 msg=%@", msgId);
+}
+
+// ---- 4) 服务端「查看完成」推送：不销毁 ----
+static void (*orig_finishView)(id, SEL, id, id);
+static void hook_finishView(id self, SEL _cmd, id arg, id msgId) {
+    SSLogOnce(@"pp_finish", @"[隐私图] 跳过 privacy_protect_finish_view msg=%@", msgId);
+}
+
+// ---- 5) 截图审计 / 截图上报 ----
+static void (*orig_setupAudit)(id, SEL);
+static void hook_setupAudit(id self, SEL _cmd) {
+    SSLogOnce(@"pp_audit_setup", @"[隐私图] 跳过 setupScreenshotAuditManager");
+}
+static void (*orig_reportShot)(id, SEL, id, id, id, id);
+static void hook_reportShot(id self, SEL _cmd, id a, id b, id c, id d) {
+    SSLogOnce(@"pp_audit_report", @"[隐私图] 跳过截图上报 requestReportScreenShot");
+}
+
+// ---- 6) 相册隐私入口（不展示隐私保护 UI） ----
+static BOOL (*orig_album_support)(id, SEL);
+static BOOL hook_album_support(id self, SEL _cmd) {
+    SSLogOnce(@"pp_album_support", @"[隐私图] SOPhotoAlbumAssetBrowseVc.supportPrivacyProtect -> NO");
+    return NO;
+}
+static void (*orig_album_sheet)(id, SEL);
+static void hook_album_sheet(id self, SEL _cmd) {
+    SSLogOnce(@"pp_album_sheet", @"[隐私图] 跳过 showPrivacyProtectSheet");
+}
+static BOOL (*orig_pcab_support)(id, SEL);
+static BOOL hook_pcab_support(id self, SEL _cmd) {
+    SSLogOnce(@"pp_pcab_support", @"[隐私图] 私聊相册底栏 privateSupportPrivacyProtect -> NO");
+    return NO;
+}
+
 #pragma mark - 装载
 
 static Class SSClass(NSString *name) {
@@ -1729,9 +1857,9 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcSet        = SSFlag(@"aigc_set",     YES);
         kAigcHide       = SSFlag(@"aigc_hide",    YES);
         kAigcAction     = SSFlag(@"aigc_action",  YES);
-        kVerboseLog     = SSFlag(@"log",          NO);   // 日志默认关（干净版）；排查时 cfg 写 log=1
+        kVerboseLog     = SSFlag(@"log",          SS_LOG_DEFAULT);   // 诊断版默认开，正式版默认关；cfg 可覆盖
 
-        SSLog(@"=== SoulSlim v1.34.2 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.35.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
@@ -1810,5 +1938,39 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(acctMgr, @"showTeenagerGuardian",   (IMP)&hook_acctTeenGuardian,   NULL);
         Class youngCfg = SSClass(@"YoungConfigModel");
         SSHook(youngCfg, @"setIsPopTeenWindow:",                     (IMP)&hook_setIsPopTeenWindow, (IMP *)&orig_setIsPopTeenWindow);
+
+        // ── 隐私图片解除（v1.35.0）──
+        Class snapInfo = SSClass(@"SOSnapInfoModel");
+        SSHook(snapInfo, @"privacyProtect",       (IMP)&hook_sim_privacyProtect, (IMP *)&orig_sim_privacyProtect);
+        SSHook(snapInfo, @"banScreenshotAndSave", (IMP)&hook_sim_banSS,          (IMP *)&orig_sim_banSS);
+        SSHook(snapInfo, @"limitViewTimes",       (IMP)&hook_sim_limit,          (IMP *)&orig_sim_limit);
+        SSHook(snapInfo, @"privacyRemainCount",   (IMP)&hook_sim_remain,         (IMP *)&orig_sim_remain);
+
+        Class ppCfg = SSClass(@"SOPhotoPrivacyProtectConfig");
+        SSHook(ppCfg, @"privacyProtect",        (IMP)&hook_ppc_protect,      (IMP *)&orig_ppc_protect);
+        SSHook(ppCfg, @"banScreenshotAndSave",  (IMP)&hook_ppc_banSS,        (IMP *)&orig_ppc_banSS);
+        SSHook(ppCfg, @"limitViewTimes",        (IMP)&hook_ppc_limit,        (IMP *)&orig_ppc_limit);
+        SSHook(ppCfg, @"limitViewTimesEnabled", (IMP)&hook_ppc_limitEnabled, (IMP *)&orig_ppc_limitEnabled);
+        SSHook(ppCfg, @"shouldUsePrivacyMode",  (IMP)&hook_ppc_useMode,      (IMP *)&orig_ppc_useMode);
+
+        Class burnTimer = SSClass(@"SOSnapMsgBurnTimer");
+        SSHook(burnTimer, @"scheduleBurnForMsgId:delay:burnBlock:", (IMP)&hook_burn_schedule, (IMP *)&orig_burn_schedule);
+        Class burnCalc = SSClass(@"SOSnapBurnDelayCalculator");
+        SSHook(burnCalc, @"calculateFinalDelayWithBaseDelay:msgId:scene:", (IMP)&hook_burn_delay, (IMP *)&orig_burn_delay);
+        Class recallSch = SSClass(@"SOPCSnapBurnRecallScheduler");
+        SSHook(recallSch, @"scheduleWithMsgId:delay:reason:completion:", (IMP)&hook_recall_schedule, (IMP *)&orig_recall_schedule);
+
+        Class pcImMgr = SSClass(@"SOPrivateChatIMManager");
+        SSHook(pcImMgr, @"_handleIMPushMsg_privacy_protect_finish_view:msgId:", (IMP)&hook_finishView, (IMP *)&orig_finishView);
+
+        SSHook(pcvc, @"setupScreenshotAuditManager", (IMP)&hook_setupAudit, NULL);
+        Class shotReq = SSClass(@"SOUploadShotScreenRequest");
+        SSHook(shotReq, @"requestReportScreenShot:onSuccess:onFailure:onFinish:", (IMP)&hook_reportShot, NULL);
+
+        Class albumVc = SSClass(@"SOPhotoAlbumAssetBrowseVc");
+        SSHook(albumVc, @"supportPrivacyProtect",   (IMP)&hook_album_support, (IMP *)&orig_album_support);
+        SSHook(albumVc, @"showPrivacyProtectSheet", (IMP)&hook_album_sheet,   NULL);
+        Class pcab = SSClass(@"SOPrivateChatPhotoAlbumBottomView");
+        SSHook(pcab, @"privateSupportPrivacyProtect", (IMP)&hook_pcab_support, (IMP *)&orig_pcab_support);
     }
 }

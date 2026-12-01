@@ -7,6 +7,14 @@ on:
 jobs:
   build:
     runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - log: 1
+            suffix: log
+          - log: 0
+            suffix: nolog
     steps:
       - name: Checkout
         run: |
@@ -42,7 +50,7 @@ jobs:
       - name: Build
         run: |
           set -o pipefail
-          make package 2>&1 | tee build.log
+          make package LOG_DEFAULT=${{ matrix.log }} 2>&1 | tee build.log
 
       - name: Fix dependency install name in staged dylib (-> @executable_path)
         # TrollFools 把 dylib 放进 app 的 @executable_path/Frameworks/，故把对
@@ -64,27 +72,27 @@ jobs:
             ldid -S "$DYLIB"
             echo "after:"; otool -L "$DYLIB" | grep -i cydiasubstrate || true
             rm -f packages/*.deb
-            dpkg-deb -b .theos/_ "packages/soulslim.deb"
-            echo "=== deb contents ==="; dpkg-deb -c packages/soulslim.deb
+            dpkg-deb -b .theos/_ "packages/soulslim_${{ matrix.suffix }}.deb"
+            echo "=== deb contents ==="; dpkg-deb -c "packages/soulslim_${{ matrix.suffix }}.deb"
           } 2>&1 | tee -a build.log
 
       - name: Upload build log (always, for diagnostics)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log
+          name: build-log-${{ matrix.suffix }}
           path: build.log
 
       - name: Upload dylib (直接给 TrollFools 用的单文件)
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: SoulSlim-dylib
+          name: SoulSlim-dylib-${{ matrix.suffix }}
           path: .theos/_/**/SoulSlim.dylib
 
       - name: Upload deb
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: SoulSlim-rootless
+          name: SoulSlim-rootless-${{ matrix.suffix }}
           path: packages/*.deb

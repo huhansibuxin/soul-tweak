@@ -13,9 +13,13 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = SoulSlim
 
+# 日志变体：0=剥离日志（正式版）  1=默认开日志（诊断版）
+# CI 用法：make package LOG_DEFAULT=1 / make package LOG_DEFAULT=0
+LOG_DEFAULT ?= 0
+
 SoulSlim_FILES = Tweak.xm
 SoulSlim_FRAMEWORKS = UIKit
 SoulSlim_LDFLAGS = -Wl,-no_warn_inits -F$(THEOS_PROJECT_DIR)/Frameworks -framework CydiaSubstrate
-SoulSlim_CFLAGS = -fobjc-arc -fno-modules -w
+SoulSlim_CFLAGS = -fobjc-arc -fno-modules -w -DSS_LOG_DEFAULT=$(LOG_DEFAULT)
 
 include $(THEOS_MAKE_PATH)/tweak.mk
