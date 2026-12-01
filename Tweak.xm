@@ -1,12 +1,18 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.38.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.38.1 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.38.1：修 v1.38.0「隐私图点了没反应」 ──
+//    真机日志（v1.38.0 log 版，27KB）实锤：点图时 `snapchatState` 原值 = 3，另有 4 / 0；
+//    v1.38.0 把它钉死成 0 ⇒ 点击判定拿到非法状态 ⇒ 图片「点不动」（自己发/对方发都中招）。
+//    privacyRemainCount / limitViewTimes 全程零命中 ⇒ 不是点击判据（hook 保留但无害）。
+//    本版：snapchatState 恒返回 3（可查看态），看过一次被写成 4 也还原成 3 ⇒ 可反复点开。
 //
 //  ── v1.38.0：隐私图「上传」与「只能看一次」分层解耦 ──
 //    · v1.36.0 能反复查看，是因为整条 _handleIMPushMsg_snapchat_state_change: 被 no-op，
 //      而它内部含 setMsgStatus: ⇒ 上传卡「发送中」。两者是同一条方法的副作用。
 //    · v1.37.0 恢复该方法修好上传，状态被正常写回 ⇒ 查看次数限制复活（老板实测）。
-//    · 本版：状态推送链路保持原生；读层钉死 snapchatState=0 / privacyRemainCount=999 /
+//    · 本版：状态推送链路保持原生；读层钉死 snapchatState=3 / privacyRemainCount=999 /
 //      limitViewTimes=999 ⇒ UI 永远认为「未查看、还能看」。
 //  ── v1.37.0：隐私图片「只留实测命中链路」+ 修「自己发图一直上传中」──
 //    · 真机日志（v1.36.0 log 版 pid=45242）实测命中只有 4 条：
@@ -1815,7 +1821,7 @@ static void hook_topFuncList_layoutSubviews(id self, SEL _cmd) {
 // ── 本版策略（只有两层，绝不碰发送 / 上传 / 状态推送）──
 //  ① 读层改写（UI 判据一律改成「未焚毁 / 不隐私 / 还能看」）：
 //       SOSnapInfoModel:     privacyProtect -> NO、banScreenshotAndSave -> NO、
-//                            snapchatState -> 0、privacyRemainCount -> 999、limitViewTimes -> 999
+//                            snapchatState -> 3（可查看态）、privacyRemainCount -> 999、limitViewTimes -> 999
 //       SOSnapMsgStateModel: burnState -> 0、shouldBeBurnedForScene: -> NO、
 //                            remainingTimeForScene: -> 999999
 //       SOGCMsgLayoutModel:  snapBurnState -> 0
@@ -1842,14 +1848,17 @@ static BOOL hook_sim_banSS(id self, SEL _cmd) {
     if (kVerboseLog) SSLogOnce(@"pp_banSS", @"[隐私图] banScreenshotAndSave -> NO");
     return NO;
 }
-// 观看状态（v1.38.0 核心）：UI 读到的永远是「未查看 / 未焚毁」，于是能反复点开
+// 观看状态（v1.38.1 核心）：恒返回 3 = 「可查看」态。
+// v1.38.0 曾把它钉成 0，真机日志实锤 —— 点隐私图时原值为 3，我们返回 0 后
+// 点击判定拿到非法状态，图片「点了没效果、点不动」（自己发/对方发都一样）。
+// 合法可看态是 3；看过一次后服务端会写成 4（或 0），这里统一还原为 3 ⇒ 可反复点开。
 static NSInteger (*orig_sim_snapchatState)(id, SEL);
 static NSInteger hook_sim_snapchatState(id self, SEL _cmd) {
     if (kVerboseLog) {
         NSInteger raw = orig_sim_snapchatState ? orig_sim_snapchatState(self, _cmd) : -1;
-        SSLogChange(@"pp_state", [NSString stringWithFormat:@"[隐私图] snapchatState 原值=%ld -> 0", (long)raw]);
+        SSLogChange(@"pp_state", [NSString stringWithFormat:@"[隐私图] snapchatState 原值=%ld -> 3", (long)raw]);
     }
-    return 0;
+    return 3;
 }
 // 剩余查看次数（v1.38.0 核心）：服务端/本地把它写成 0 也照样返回 999
 static NSInteger (*orig_sim_remainCount)(id, SEL);
@@ -1966,7 +1975,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          SS_LOG_DEFAULT);   // 诊断版默认开，正式版默认关；cfg 可覆盖
 
-        SSLog(@"=== SoulSlim v1.38.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.38.1 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
