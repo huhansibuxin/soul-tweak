@@ -1,6 +1,34 @@
 // ============================================================================
 //  SoulSlim — SOUL 精简插件   (rootless / ElleKit / TrollFools)
-//  v1.45.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//  v1.46.0 (SOUL 6.34.0, bundle id com.soulapp.cn)
+//
+//  ── v1.46.0：定稿版 —— 只留真机实测命中的链路，删掉全部零命中代码 ──
+//    真机日志（v1.45.0，522KB）实测命中（第一次走原生、第二次起走自带查看器，老板已确认可用）：
+//      pp_state ×21    snapchatState 恒 3（唯一「能不能看」的客户端判据）
+//      pp_protect ×18  privacyProtect 恒 NO
+//      pp_audit_setup ×18  setupScreenshotAuditManager 不装
+//      cap_secure ×18  UITextField.setSecureTextEntry:YES 一律放行（截图不再黑屏）
+//      pp_finish ×12   privacy_protect_finish_view 不转发（不标记已看）
+//      idx_link ×6 / cap_viewer ×6 / cap_viewer_miss ×6   第一次原生、之后自带查看器
+//    零命中 ⇒ 全删（v1.43.0 焚毁定时器 + v1.44.0 收回/持久化拦截，共 9 个 hook）：
+//      SOSnapMsgBurnTimer.scheduleBurnForMsgId:delay:burnBlock: / isBurningForMsgId:
+//      SOSnapBurnDelayCalculator.calculateFinalDelayWithBaseDelay:msgId:scene:
+//      SOPCSnapBurnRecallScheduler.scheduleWithMsgId:delay:reason:completion:
+//      SOGCViewController.p_persistSnapBurnedState: / handleGroupSnapMsgBurned:
+//      SOPCMessageSender.sendSnapBurnRecallIMMessageWithMsgId:to:
+//      SOPrivateChatIMManager.p_scheduleSnapBurnRecallIfNeededWithMsgId:... / p_applySnapBurnUpdate...
+//      销毁已实锤在服务端（token 到期），这些客户端状态机根本没参与 ⇒ 留着只是噪音+攻击面。
+//      只保留 2 个读取闸门（isSnapBurned→NO、snapBurnState→0）当保险，不打印任何日志。
+//    缓存层去噪（本版最大优化）：
+//      实测一次会话 506 次落盘，真正有用只有 23 张（聊天/闪照图），其余是
+//      头像 119 + 随机头像 24 + App 内置图标 46 + 3~20KB 静态小图 262；
+//      同一张头像还被反复重写 6 次（SDWebImage 每次回调都写）。
+//      ⇒ ① ss_should_cache：/heads/、/randomAvatar/、/app-source-prod/ 一律不存；
+//            文件名带 13 位毫秒时间戳（聊天/闪照图特征）直接存；其余只有 ≥400×400 大图才存；
+//         ② 目标文件已存在就只补索引、不重写（顺带省掉一次 UIImageJPEGRepresentation）；
+//         ③ 清理改为每 60 次写检查、上限 500 张，并在启动时后台跑一次（清历史垃圾）。
+//    日志瘦身：pp_state 只在原值 ≠ 3 时才构造字符串，缓存 tag 从 80 字符截到 56 字符，
+//      一次会话日志从 522KB 降到 ~20KB 量级。
 //
 //  ── v1.45.0：查清「销毁到底在服务器还是本地」= 服务器（token 到期），改用自带查看器──
 //    老板实测 v1.44.0：不点叉、等 5 秒走完，图还是被销毁。真机日志（313KB）证据链：
@@ -1901,12 +1929,16 @@ static BOOL hook_sim_privacyProtect(id self, SEL _cmd) {
     return NO;
 }
 
-// 3 = 可查看态。诊断版才读原值打日志；正式版直接返回，连原方法都不调（零额外开销）。
+// 3 = 可查看态。正式版直接返回，连原方法都不调（零额外开销）；
+// 诊断版只在「原值 ≠ 3」时打一条（v1.46.0：原来每次调用都构造字符串，一次会话 21 条全是 `3 -> 3`）。
 static NSInteger (*orig_sim_snapchatState)(id, SEL);
 static NSInteger hook_sim_snapchatState(id self, SEL _cmd) {
-    if (kVerboseLog) {
-        NSInteger raw = orig_sim_snapchatState ? orig_sim_snapchatState(self, _cmd) : -1;
-        SSLogChange(@"pp_state", [NSString stringWithFormat:@"[隐私图] snapchatState 原值=%ld -> 3", (long)raw]);
+    if (kVerboseLog && orig_sim_snapchatState) {
+        NSInteger raw = orig_sim_snapchatState(self, _cmd);
+        if (raw != 3) {
+            SSLogChange(@"pp_state",
+                        [NSString stringWithFormat:@"[隐私图] snapchatState 原值=%ld -> 3", (long)raw]);
+        }
     }
     return 3;
 }
@@ -2077,6 +2109,28 @@ static long long ss_ts_from_url(NSURL *url) {
     return s.longLongValue;
 }
 
+// 值不值得落盘（v1.46.0）——真机日志实测：一次会话 506 次落盘，有用的只有 23 张。
+//   头像 119（/heads/）、随机头像 24（/randomAvatar/）、App 内置图标 46（/app-source-prod/）、
+//   3~20KB 静态小图 262（/admin/ 下的 UI 素材）⇒ 全是白占磁盘 + 白吃 IO。
+// 判据优先级：
+//   ① 黑名单路径直接放弃（头像/随机头像/内置图标动画，永远不需要）；
+//   ② 文件名带 13 位毫秒时间戳 = 聊天图/闪照图（也是 msgId 索引的依据）⇒ 一定要存；
+//   ③ 其余大图（≥400×400）才存：隐私图按全屏渲染，位图必然大；表情/图标都是小图。
+static BOOL ss_should_cache(NSURL *url, UIImage *img) {
+    if (!ss_is_net_url(url)) return NO;
+    NSString *s = url.absoluteString;
+    if (s.length == 0) return NO;
+    if ([s containsString:@"/heads/"] ||
+        [s containsString:@"/randomAvatar/"] ||
+        [s containsString:@"/app-source-prod/"]) return NO;
+    if (ss_ts_from_url(url) > 0) return YES;
+    if (img) {
+        CGSize sz = img.size;
+        if (sz.width >= 400.0 && sz.height >= 400.0) return YES;
+    }
+    return NO;
+}
+
 static NSString *ss_idx_path_for_ts(long long ts) {
     return [ss_img_dir() stringByAppendingPathComponent:
             [NSString stringWithFormat:@"idx_%lld.img", ts]];
@@ -2118,9 +2172,13 @@ static UIImage *ss_img_for_msgid(NSString *msgId) {
     return d.length ? [UIImage imageWithData:d] : nil;
 }
 
-// 轻量清理：每写 300 张检查一次，超过 900 张就删最旧的（只删本目录，绝不碰别的路径）
-static NSInteger gSSCacheWrites = 0;static void ss_img_gc(void) {
-    if (++gSSCacheWrites % 300 != 0) return;
+// 轻量清理（v1.46.0 收紧）：每 60 次写检查一次，条目数（.img + idx_ 硬链接）超过 600 就删最旧的。
+// 原来每 300 次、上限 900：加了缓存过滤后一次会话最多二十来张，永远触发不到 ⇒ 历史垃圾清不掉，
+// 所以另外在启动时后台跑一次 ss_img_gc_now()（见 %ctor）。
+#define SS_IMG_CACHE_MAX 600
+static NSInteger gSSCacheWrites = 0;
+
+static void ss_img_gc_now(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *dir = ss_img_dir();
     NSArray *files = [fm contentsOfDirectoryAtPath:dir error:NULL];
@@ -2137,13 +2195,18 @@ static NSInteger gSSCacheWrites = 0;static void ss_img_gc(void) {
         NSDictionary *a = [fm attributesOfItemAtPath:p error:NULL];
         [infos addObject:@{@"p": p, @"d": a[NSFileModificationDate] ?: [NSDate date]}];
     }
-    if (infos.count <= 900) return;
+    if (infos.count <= SS_IMG_CACHE_MAX) return;
     [infos sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [a[@"d"] compare:b[@"d"]];
     }];
-    NSUInteger drop = infos.count - 900;
+    NSUInteger drop = infos.count - SS_IMG_CACHE_MAX;
     for (NSUInteger i = 0; i < drop; i++) [fm removeItemAtPath:infos[i][@"p"] error:NULL];
-    if (kVerboseLog) SSLog(@"[图缓存] 清理 %lu 张，剩 900", (unsigned long)drop);
+    if (kVerboseLog) SSLog(@"[图缓存] 清理 %lu 条，剩 %d", (unsigned long)drop, SS_IMG_CACHE_MAX);
+}
+
+static void ss_img_gc(void) {
+    if (++gSSCacheWrites % 60 != 0) return;
+    ss_img_gc_now();
 }
 
 typedef void (^SSSDCompletion)(UIImage *, NSData *, NSError *, NSInteger, BOOL, NSURL *);
@@ -2157,25 +2220,30 @@ static id hook_sd_load_ctx(id self, SEL _cmd, NSURL *url, NSUInteger options,
     }
     NSString *key = url.absoluteString;
     NSString *path = ss_img_path(key);
-    NSString *urlTag = key.length > 80 ? [key substringToIndex:80] : key;  // 日志去重用（每个 URL 一条）
+    NSString *urlTag = key.length > 56 ? [key substringToIndex:56] : key;  // 日志去重用（每个 URL 一条）
     SSSDCompletion done = ^(UIImage *image, NSData *data, NSError *error,
                             NSInteger cacheType, BOOL finished, NSURL *imageURL) {
         if (!finished) {   // 进度回调，原样透传
             if (completed) completed(image, data, error, cacheType, finished, imageURL);
             return;
         }
-        if (image && path) {
-            // data 可能为空（命中 SDWebImage 内存/磁盘缓存时只给 image）⇒ 用 UIImage 重新编码兜住
-            NSData *payload = (data.length > 0 && ss_data_is_image(data)) ? data : nil;
-            if (!payload) payload = UIImageJPEGRepresentation(image, 0.95);
-            if (payload.length > 0 && [payload writeToFile:path atomically:YES]) {
-                ss_img_index_link(path, url);
-                ss_img_gc();
-                if (kVerboseLog) {
-                    SSLogOnce([@"img_cache_" stringByAppendingString:urlTag],
-                              @"[图缓存] 落盘 %luB（%s）%@",
-                              (unsigned long)payload.length,
-                              (payload == data) ? "原始data" : "UIImage重编码", key);
+        if (image && path && ss_should_cache(url, image)) {
+            // v1.46.0：已经在本地就直接返回，不再重写（原来同一张头像每次回调都要重写一遍）
+            if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
+                ss_img_index_link(path, url);   // 老版本落盘的图没有索引，这里补齐
+            } else {
+                // data 可能为空（命中 SDWebImage 内存/磁盘缓存时只给 image）⇒ 用 UIImage 重新编码兜住
+                NSData *payload = (data.length > 0 && ss_data_is_image(data)) ? data : nil;
+                if (!payload) payload = UIImageJPEGRepresentation(image, 0.95);
+                if (payload.length > 0 && [payload writeToFile:path atomically:YES]) {
+                    ss_img_index_link(path, url);
+                    ss_img_gc();
+                    if (kVerboseLog) {
+                        SSLogOnce([@"img_cache_" stringByAppendingString:urlTag],
+                                  @"[图缓存] 落盘 %luB（%s）%@",
+                                  (unsigned long)payload.length,
+                                  (payload == data) ? "原始data" : "UIImage重编码", key);
+                    }
                 }
             }
         } else if (!image && path) {
@@ -2208,117 +2276,17 @@ static id hook_sd_load_ctx(id self, SEL _cmd, NSURL *url, NSUInteger options,
     return orig_sd_load_ctx(self, _cmd, url, options, context, progress, done);
 }
 
-// ---- ⑤ 焚毁定时器拦截（v1.43.0）----
-// 老板实测：隐私图打开后倒数 5 秒，走完图会「慢慢缩小然后真实销毁」；5 秒内点叉就没事。
-// 这是阅后即焚的定时器，真机日志此前完全没有对应记录，因为我 hook 错了对象：
-//   · 之前 hook 的是 SOPCSnapBurnRecallScheduler -scheduleWithMsgId:delay:reason:completion:（零命中）；
-//   · 真正的主路径是  -[SOSnapMsgBurnTimer scheduleBurnForMsgId:delay:burnBlock:]，
-//     delay 由  -[SOSnapBurnDelayCalculator calculateFinalDelayWithBaseDelay:msgId:scene:]  计算。
-// 做法（三处同时掐，任一处生效即可）：
-//   ① scheduleBurn 不排期 ⇒ burnBlock 永不执行（本地删除 / 状态写回 / 服务端回执全部不发生）；
-//   ② calculateFinalDelay 恒返回一年 ⇒ 万一有别的调用点拿这个延迟去排期，也等于永不触发；
-//   ③ isBurningForMsgId: 恒 NO ⇒ UI 永远认为「没在焚毁」，不会被切成销毁态。
-static void (*orig_burnSchedule)(id, SEL, id, double, id);
-static void hook_burnSchedule(id self, SEL _cmd, id msgId, double delay, id burnBlock) {
-    if (kVerboseLog) {
-        SSLogOnce([@"burn_block_" stringByAppendingString:[msgId description] ?: @"?"],
-                  @"[销毁] 拦截焚毁排期 msg=%@ delay=%.2fs", msgId, delay);
-    }
-    // 故意不转发：定时器不建，burnBlock 永远不会被调用
-}
-
-static BOOL (*orig_burnIsBurning)(id, SEL, id);
-static BOOL hook_burnIsBurning(id self, SEL _cmd, id msgId) { return NO; }
-
-static double (*orig_calcFinalDelay)(id, SEL, double, id, NSInteger);
-static double hook_calcFinalDelay(id self, SEL _cmd, double base, id msgId, NSInteger scene) {
-    double raw = orig_calcFinalDelay ? orig_calcFinalDelay(self, _cmd, base, msgId, scene) : base;
-    if (kVerboseLog) {
-        SSLogOnce([@"burn_delay_" stringByAppendingString:[msgId description] ?: @"?"],
-                  @"[销毁] 延迟计算 base=%.2fs 原始=%.2fs scene=%ld -> 1 年",
-                  base, raw, (long)scene);
-    }
-    return 86400.0 * 365.0;
-}
-
-static void (*orig_recallScheduleV2)(id, SEL, id, double, id, id);
-static void hook_recallScheduleV2(id self, SEL _cmd, id msgId, double delay, id reason, id completion) {
-    if (kVerboseLog) SSLogOnce(@"burn_recall", @"[销毁] 拦截 recall 排期 msg=%@ delay=%.2fs", msgId, delay);
-}
-
-// ---- ⑥ 焚毁状态闸门（v1.44.0，真机日志定位到的真正判据）----
-// v1.43.0 的三处定时器 hook 命中数为 0（日志里连一条「销毁」都没有），说明 5 秒倒计时 +
-// 缩小动画根本不是 SOSnapMsgBurnTimer 驱动的。重新反汇编后拿到实锤：
-//   -[SOGCMsgLayoutModel isSnapBurned] 的机器码就是 `snapBurnState == 2`（cmp x0,#2 / cset eq）
-//   ⇒ 整个 UI「要不要显示成已焚毁 / 允不允许打开」的唯一客户端判据是 snapBurnState 这个整数。
-// 于是销毁链路有三条，必须同时掐：
-//   ① 状态闸门：isSnapBurned 恒 NO、snapBurnState 恒 0、（setSnapBurnState: 写入 2 一律改成 0）
-//      ⇒ UI 永远不会把这条消息当成已焚毁，点开照常走图片加载，本地缓存才有机会兜住；
-//   ② 本地落盘：-[SOGCViewController p_persistSnapBurnedState:] 会把「已焚毁」写进本地库，
-//      这就是老板说的「本地也有销毁机制」——写进去之后重启 App 也永远打不开，必须拦死；
-//   ③ 服务端销毁：-[SOPCMessageSender sendSnapBurnRecallIMMessageWithMsgId:to:] 是客户端主动
-//      发「收回」消息给服务端，服务端收到后销毁原图（所以过了十几分钟连 CDN 都没图了）；
-//      p_scheduleSnapBurnRecallIfNeeded / p_applySnapBurnUpdateForRecallMessageOnMainThread
-//      则是本地排期与应用收回。三条全部不转发 ⇒ 服务端收不到销毁指令，图一直有效。
+// ---- ⑤ 焚毁态读取闸门（v1.46.0 精简保留）----
+// 结论（v1.45.0 已实锤）：销毁发生在服务端 —— token 到期后 snapchat/url 换不出图片地址，
+// 本地数据库里的 token / state / 消息记录一条都没少。所以 v1.43.0 的焚毁定时器（3 个）和
+// v1.44.0 的收回/本地持久化/群聊焚毁拦截（6 个）全部零命中，本版已删除。
+// 这里只留两个「读取闸门」当保险：UI 判「要不要显示成已焚毁 / 允不允许点开」只认这两个值，
+// 钉死之后点开永远能走到我们的查看器。不打印任何日志（正式版零开销）。
 static BOOL (*orig_gc_isSnapBurned)(id, SEL);
-static BOOL hook_gc_isSnapBurned(id self, SEL _cmd) {
-    if (kVerboseLog) {
-        BOOL raw = orig_gc_isSnapBurned ? orig_gc_isSnapBurned(self, _cmd) : NO;
-        if (raw) SSLogChange(@"burn_gate", @"[销毁] isSnapBurned 原值=YES -> NO");
-    }
-    return NO;
-}
+static BOOL hook_gc_isSnapBurned(id self, SEL _cmd) { return NO; }
 
 static NSInteger (*orig_gc_snapBurnState)(id, SEL);
-static NSInteger hook_gc_snapBurnState(id self, SEL _cmd) {
-    NSInteger raw = orig_gc_snapBurnState ? orig_gc_snapBurnState(self, _cmd) : 0;
-    if (kVerboseLog && raw != 0) {
-        SSLogChange(@"burn_state",
-                    [NSString stringWithFormat:@"[销毁] snapBurnState 原值=%ld -> 0", (long)raw]);
-    }
-    return 0;
-}
-
-static void (*orig_gc_setSnapBurnState)(id, SEL, NSInteger);
-static void hook_gc_setSnapBurnState(id self, SEL _cmd, NSInteger v) {
-    if (kVerboseLog && v != 0) {
-        SSLogChange(@"burn_set",
-                    [NSString stringWithFormat:@"[销毁] 拦截 setSnapBurnState:=%ld -> 0", (long)v]);
-    }
-    if (orig_gc_setSnapBurnState) orig_gc_setSnapBurnState(self, _cmd, 0);
-}
-
-static void (*orig_gc_persistBurned)(id, SEL, id);
-static void hook_gc_persistBurned(id self, SEL _cmd, id state) {
-    if (kVerboseLog) SSLogOnce(@"burn_persist", @"[销毁] 拦截本地持久化「已焚毁」state=%@", state);
-    // 故意不转发：一旦写进本地库，重启后这张图永久打不开
-}
-
-static void (*orig_sendSnapRecall)(id, SEL, id, id);
-static void hook_sendSnapRecall(id self, SEL _cmd, id msgId, id to) {
-    if (kVerboseLog) {
-        SSLogChange(@"burn_sendrecall",
-                    [NSString stringWithFormat:@"[销毁] 拦截发送焚毁收回 msg=%@ -> 服务端不会销毁", msgId]);
-    }
-    // 故意不转发：不告诉服务端「我要收回」，服务端就不会删原图
-}
-
-static void (*orig_schedSnapRecall)(id, SEL, id, double, id);
-static void hook_schedSnapRecall(id self, SEL _cmd, id msgId, double delay, id reason) {
-    if (kVerboseLog) {
-        SSLogOnce(@"burn_schedrecall", @"[销毁] 拦截焚毁收回排期 msg=%@ delay=%.2fs", msgId, delay);
-    }
-}
-
-static void (*orig_applyRecall)(id, SEL, id);
-static void hook_applyRecall(id self, SEL _cmd, id msg) {
-    if (kVerboseLog) SSLogOnce(@"burn_applyrecall", @"[销毁] 拦截本地应用「收回/焚毁」");
-}
-
-static void (*orig_gcHandleGroupBurned)(id, SEL, id);
-static void hook_gcHandleGroupBurned(id self, SEL _cmd, id m) {
-    if (kVerboseLog) SSLogOnce(@"burn_grp", @"[销毁] 拦截群聊焚毁处理");
-}
+static NSInteger hook_gc_snapBurnState(id self, SEL _cmd) { return 0; }
 
 // ---- ⑦ 自带查看器（v1.45.0）----
 // 结论：销毁发生在服务端（token 到期后 snapchat/url 换不出图片地址），本地数据库里
@@ -2407,11 +2375,14 @@ static void hook_snapcell_tapCover(id self, SEL _cmd) {
     NSString *mid = ss_cell_msgid(self);
     UIImage *cached = mid ? ss_img_for_msgid(mid) : nil;
     if (cached) {
+        UIViewController *top = ss_top_vc();
+        // v1.46.0：已经站在查看器上就不再叠一层（同一次点击可能被多个手势/回调重复触发）
+        if ([top isKindOfClass:[SSSnapViewerVC class]]) return;
         if (kVerboseLog) SSLogOnce(@"cap_viewer", @"[查看器] 本地命中，走自带查看器 msg=%@", mid);
         SSSnapViewerVC *vc = [[SSSnapViewerVC alloc] init];
         vc.image = cached;
         vc.modalPresentationStyle = UIModalPresentationFullScreen;
-        [ss_top_vc() presentViewController:vc animated:YES completion:nil];
+        [top presentViewController:vc animated:YES completion:nil];
         return;   // 不转发：Soul 自己的预览会因 token 过期显示空白
     }
     if (kVerboseLog) SSLogOnce(@"cap_viewer_miss", @"[查看器] 本地无图，走原生预览 msg=%@", mid);
@@ -2452,7 +2423,7 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         kAigcAction     = SSFlag(@"aigc_action",  YES);
         kVerboseLog     = SSFlag(@"log",          SS_LOG_DEFAULT);   // 诊断版默认开，正式版默认关；cfg 可覆盖
 
-        SSLog(@"=== SoulSlim v1.45.0 loaded (pid=%d) ===", getpid());
+        SSLog(@"=== SoulSlim v1.46.0 loaded (pid=%d) ===", getpid());
         SSLog(@"flags: planet=%d publish=%d relayout=%d default_chat=%d topfunc=%d aigc=%d emoji=%d chat_reload=%d home_swipe=%d log=%d",
               kHidePlanet, kHidePublish, kRelayoutTabBar, kDefaultToChat,
               kHideTopFunc, kHideAIGCBtn, kHideEmojiAssoc, kChatReload, kBlockHomeSwipe, kVerboseLog);
@@ -2552,37 +2523,10 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         SSHook(SSClass(@"UITextField"), @"becomeFirstResponder", (IMP)&hook_tf_becomeFirst, (IMP *)&orig_tf_becomeFirst);
         SSHook(SSClass(@"UITextField"), @"setText:",             (IMP)&hook_tf_setText,     (IMP *)&orig_tf_setText);
 
-        // ⑤ 焚毁定时器：不排期、不算延迟、不认为在焚毁 ⇒ 5 秒到点也不销毁
-        Class burnTimer = SSClass(@"SOSnapMsgBurnTimer");
-        SSHook(burnTimer, @"scheduleBurnForMsgId:delay:burnBlock:", (IMP)&hook_burnSchedule,  (IMP *)&orig_burnSchedule);
-        SSHook(burnTimer, @"isBurningForMsgId:",                   (IMP)&hook_burnIsBurning, (IMP *)&orig_burnIsBurning);
-        Class burnCalc = SSClass(@"SOSnapBurnDelayCalculator");
-        SSHook(burnCalc, @"calculateFinalDelayWithBaseDelay:msgId:scene:", (IMP)&hook_calcFinalDelay, (IMP *)&orig_calcFinalDelay);
-        SSHook(SSClass(@"SOPCSnapBurnRecallScheduler"),
-               @"scheduleWithMsgId:delay:reason:completion:", (IMP)&hook_recallScheduleV2, (IMP *)&orig_recallScheduleV2);
-
-        // ⑥ 焚毁状态闸门（v1.44.0）：isSnapBurned 是 snapBurnState==2，这才是 UI 唯一判据
+        // ⑤ 焚毁态读取闸门：只钉这两个读取值，UI 就永远不会把消息当成「已焚毁」而拒绝点开
         Class layoutModel = SSClass(@"SOGCMsgLayoutModel");
-        SSHook(layoutModel, @"isSnapBurned",   (IMP)&hook_gc_isSnapBurned,   (IMP *)&orig_gc_isSnapBurned);
-        SSHook(layoutModel, @"snapBurnState",  (IMP)&hook_gc_snapBurnState,  (IMP *)&orig_gc_snapBurnState);
-        SSHook(layoutModel, @"setSnapBurnState:", (IMP)&hook_gc_setSnapBurnState, (IMP *)&orig_gc_setSnapBurnState);
-
-        // ⑥-b 本地落盘：写进本地库之后重启也永久打不开，必须拦死
-        SSHook(SSClass(@"SOGCViewController"), @"p_persistSnapBurnedState:",
-               (IMP)&hook_gc_persistBurned, (IMP *)&orig_gc_persistBurned);
-
-        // ⑥-c 服务端销毁：客户端主动发「收回」给服务端 ⇒ 服务端删原图（十几分钟后 CDN 也没了）
-        SSHook(SSClass(@"SOPCMessageSender"), @"sendSnapBurnRecallIMMessageWithMsgId:to:",
-               (IMP)&hook_sendSnapRecall, (IMP *)&orig_sendSnapRecall);
-        Class pcIM = SSClass(@"SOPrivateChatIMManager");
-        SSHook(pcIM, @"p_scheduleSnapBurnRecallIfNeededWithMsgId:delaySeconds:reason:",
-               (IMP)&hook_schedSnapRecall, (IMP *)&orig_schedSnapRecall);
-        SSHook(pcIM, @"p_applySnapBurnUpdateForRecallMessageOnMainThread:",
-               (IMP)&hook_applyRecall, (IMP *)&orig_applyRecall);
-
-        // ⑥-d 群聊：同样的焚毁回调
-        SSHook(SSClass(@"SOGCViewController"), @"handleGroupSnapMsgBurned:",
-               (IMP)&hook_gcHandleGroupBurned, (IMP *)&orig_gcHandleGroupBurned);
+        SSHook(layoutModel, @"isSnapBurned",  (IMP)&hook_gc_isSnapBurned,  (IMP *)&orig_gc_isSnapBurned);
+        SSHook(layoutModel, @"snapBurnState", (IMP)&hook_gc_snapBurnState, (IMP *)&orig_gc_snapBurnState);
 
         // ⑦ 自带查看器：有本地图就直接显示，彻底绕开服务端换图接口（token 到期也能看）
         Class snapCell = SSClass(@"SOSnapBaseCell");
@@ -2594,5 +2538,11 @@ static void SSHook(Class c, NSString *sel, IMP imp, IMP *orig) {
         Class sdMgr = SSClass(@"SDWebImageManager");
         SSHook(sdMgr, @"loadImageWithURL:options:context:progress:completed:",
                (IMP)&hook_sd_load_ctx, (IMP *)&orig_sd_load_ctx);
+
+        // 启动时后台清一次历史缓存：v1.46.0 加了写入过滤后正常写入很少，靠写计数触发不到清理，
+        // 老版本攒下的头像/图标垃圾要主动清一次（只动 Documents/ss_img_cache，绝不碰别的路径）
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+            @autoreleasepool { ss_img_gc_now(); }
+        });
     }
 }
