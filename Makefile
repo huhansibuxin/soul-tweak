@@ -20,6 +20,12 @@ LOG_DEFAULT ?= 0
 SoulSlim_FILES = Tweak.xm
 SoulSlim_FRAMEWORKS = UIKit
 SoulSlim_LDFLAGS = -Wl,-no_warn_inits -F$(THEOS_PROJECT_DIR)/Frameworks -framework CydiaSubstrate
-SoulSlim_CFLAGS = -fobjc-arc -fno-modules -w -DSS_LOG_DEFAULT=$(LOG_DEFAULT)
+SoulSlim_CFLAGS = -fobjc-arc -fno-modules -w
+# ⚠️ Tweak.xm 经 logos 预处理后生成的是 .mm，实际编译走 OBJCFLAGS 规则，
+#    只写 _CFLAGS 的话 -D 根本不进 clang 命令（v1.38.0 实测两个包字节完全相同）。
+#    三处都带上，确保宏一定送达。
+SoulSlim_OBJCFLAGS  = -DSS_LOG_DEFAULT=$(LOG_DEFAULT)
+SoulSlim_OBJCCFLAGS = -DSS_LOG_DEFAULT=$(LOG_DEFAULT)
+SoulSlim_CFLAGS += -DSS_LOG_DEFAULT=$(LOG_DEFAULT)
 
 include $(THEOS_MAKE_PATH)/tweak.mk

@@ -522,6 +522,15 @@ static BOOL kBlockHomeSwipe = YES;   // 禁用单聊页「右滑进入对方空�
 #endif
 static BOOL kVerboseLog     = SS_LOG_DEFAULT;   // 编译期默认（0=剥离 / 1=诊断）；运行期 cfg log=1/0 可覆盖
 
+// 编译期水印：下载后 `strings SoulSlim.dylib | grep SoulSlim_BUILD` 即可确认
+// -DSS_LOG_DEFAULT 是否真的送达 clang（v1.38.0 踩过一次：两个包字节完全相同）
+__attribute__((used)) static const char kBuildTag[] =
+#if SS_LOG_DEFAULT
+    "SoulSlim_BUILD=LOG";
+#else
+    "SoulSlim_BUILD=NOLOG";
+#endif
+
 // aigc 子开关（v1.7.0 起的细分，已证与聊天记录无关）
 static BOOL kAigcGet        = YES;
 static BOOL kAigcSet        = YES;
